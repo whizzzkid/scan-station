@@ -2,13 +2,18 @@ use crate::config::FilesystemConfig;
 use crate::error::{Result, ScanStationError};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Backend that copies scanned files to a local directory.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Backend that atomically copies scanned files to a local directory.
+#[derive(Debug)]
 pub struct FilesystemBackend {
     path: PathBuf,
 }
 
 impl FilesystemBackend {
+    #[must_use]
     pub fn new(config: &FilesystemConfig) -> Self {
         Self {
             path: config.path.clone(),
@@ -18,7 +23,7 @@ impl FilesystemBackend {
 
 #[async_trait]
 impl super::Backend for FilesystemBackend {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "filesystem"
     }
 
@@ -28,6 +33,12 @@ impl super::Backend for FilesystemBackend {
             .ok_or_else(|| ScanStationError::Scan("source path has no filename".into()))?;
 
         let dest = self.path.join(filename);
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_dest = self.path.join(format!(
+            ".{}.{}.{seq}.tmp",
+            filename.to_string_lossy(),
+            std::process::id()
+        ));
 
         tracing::info!(
             src = %src.display(),
@@ -35,12 +46,21 @@ impl super::Backend for FilesystemBackend {
             "copying file"
         );
 
-        tokio::fs::copy(src, &dest)
-            .await
-            .map_err(|e| ScanStationError::Upload {
+        if let Err(e) = tokio::fs::copy(src, &tmp_dest).await {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(ScanStationError::Upload {
                 backend: "filesystem".into(),
-                source: format!("copy to {}: {e}", dest.display()).into(),
-            })?;
+                source: format!("copy to {}: {e}", tmp_dest.display()).into(),
+            });
+        }
+
+        if let Err(e) = tokio::fs::rename(&tmp_dest, &dest).await {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(ScanStationError::Upload {
+                backend: "filesystem".into(),
+                source: format!("rename to {}: {e}", dest.display()).into(),
+            });
+        }
 
         Ok(())
     }
@@ -67,7 +87,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tempfile::tempdir().unwrap();
 
-        // Create a source file
         let src = src_dir.path().join("test.pdf");
         tokio::fs::write(&src, b"fake pdf content").await.unwrap();
 
