@@ -10,7 +10,6 @@ pub struct PapraBackend {
     api_url: String,
     api_key: String,
     organization_id: String,
-    ocr_language: Option<String>,
 }
 
 impl std::fmt::Debug for PapraBackend {
@@ -19,7 +18,6 @@ impl std::fmt::Debug for PapraBackend {
             .field("api_url", &self.api_url)
             .field("api_key", &"[REDACTED]")
             .field("organization_id", &self.organization_id)
-            .field("ocr_language", &self.ocr_language)
             .finish_non_exhaustive()
     }
 }
@@ -48,6 +46,13 @@ impl PapraBackend {
             ));
         }
 
+        if config.ocr_language.is_some() {
+            tracing::warn!(
+                "papra: `ocr_language` is ignored; Papra's upload API has no per-upload OCR \
+                 option. Set DOCUMENTS_OCR_LANGUAGES on the Papra server instead"
+            );
+        }
+
         let client = Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(HTTP_REQUEST_TIMEOUT)
@@ -61,7 +66,6 @@ impl PapraBackend {
             api_url: config.api_url.trim_end_matches('/').to_owned(),
             api_key: config.api_key.clone(),
             organization_id: config.organization_id.clone(),
-            ocr_language: config.ocr_language.clone(),
         })
     }
 
@@ -95,11 +99,7 @@ impl super::Backend for PapraBackend {
                 source: format!("mime error: {e}").into(),
             })?;
 
-        let mut form = reqwest::multipart::Form::new().part("file", file_part);
-
-        if let Some(ref lang) = self.ocr_language {
-            form = form.text("ocrLanguages", lang.clone());
-        }
+        let form = reqwest::multipart::Form::new().part("file", file_part);
 
         let url = self.endpoint();
         tracing::debug!(url = %url, "uploading to papra");
@@ -119,6 +119,13 @@ impl super::Backend for PapraBackend {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            // Papra de-duplicates by SHA-256. A 409 means the identical file is
+            // already stored (e.g. an earlier attempt succeeded but its response
+            // was lost), so the upload goal is met and retrying would be wrong.
+            if status == reqwest::StatusCode::CONFLICT && body.contains("document.already_exists") {
+                tracing::warn!("papra: document already exists; treating upload as successful");
+                return Ok(());
+            }
             return Err(ScanStationError::Upload {
                 backend: "papra".into(),
                 source: format!("HTTP {status}: {body}").into(),
@@ -186,6 +193,66 @@ mod tests {
         std::fs::write(tmp.path(), b"fake pdf").unwrap();
 
         backend.upload(tmp.path()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_sends_only_the_file_part() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path_regex("/api/organizations/org-456/documents"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let backend = PapraBackend::new(&test_config(&server.uri())).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"fake pdf").unwrap();
+        backend.upload(tmp.path()).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("name=\"file\""), "missing file part: {body}");
+        assert!(
+            !body.contains("ocrLanguages"),
+            "unexpected OCR field: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_document_counts_as_success() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(409).set_body_string(
+                r#"{"error":{"code":"document.already_exists","message":"Document already exists."}}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let backend = PapraBackend::new(&test_config(&server.uri())).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"fake pdf").unwrap();
+
+        backend.upload(tmp.path()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn other_conflicts_still_fail() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(409).set_body_string("something else"))
+            .mount(&server)
+            .await;
+
+        let backend = PapraBackend::new(&test_config(&server.uri())).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"fake pdf").unwrap();
+
+        let err = backend.upload(tmp.path()).await.unwrap_err();
+        assert!(err.to_string().contains("409"), "got: {err}");
     }
 
     #[tokio::test]
