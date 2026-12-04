@@ -41,6 +41,41 @@ pub struct ScanConfig {
 
     #[serde(default = "default_tmp_dir")]
     pub tmp_dir: PathBuf,
+
+    /// Clockwise rotation applied to every page after scanning (0, 90, 180, 270).
+    /// Defaults to 180: sheets fed per the ADF's loading direction come out
+    /// upside down otherwise.
+    #[serde(default = "default_rotate")]
+    pub rotate: u16,
+
+    /// Page order of the final PDF. Defaults to `reverse`: the flipped feed
+    /// that inverts pages also yields the last sheet's back side first.
+    #[serde(default = "default_page_order")]
+    pub page_order: PageOrder,
+}
+
+/// Order of pages in the final PDF relative to the order the scanner fed them.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PageOrder {
+    /// Keep the scanner's feed order.
+    Normal,
+    /// Reverse the scanner's feed order.
+    Reverse,
+}
+
+impl std::str::FromStr for PageOrder {
+    type Err = ScanStationError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "normal" => Ok(Self::Normal),
+            "reverse" => Ok(Self::Reverse),
+            _ => Err(ScanStationError::Config(format!(
+                "invalid page order '{raw}': expected \"normal\" or \"reverse\""
+            ))),
+        }
+    }
 }
 
 impl Default for ScanConfig {
@@ -53,6 +88,8 @@ impl Default for ScanConfig {
             date_format: default_date_format(),
             scan_program: default_scan_program(),
             tmp_dir: default_tmp_dir(),
+            rotate: default_rotate(),
+            page_order: default_page_order(),
         }
     }
 }
@@ -77,6 +114,12 @@ fn default_scan_program() -> String {
 }
 fn default_tmp_dir() -> PathBuf {
     PathBuf::from("/tmp/scan-station")
+}
+fn default_rotate() -> u16 {
+    180
+}
+fn default_page_order() -> PageOrder {
+    PageOrder::Reverse
 }
 
 /// Per-backend retry configuration.
@@ -356,6 +399,13 @@ pub fn validate(config: &AppConfig) -> Result<()> {
             "scan.dpi must be greater than 0".into(),
         ));
     }
+    if !crate::pdf::VALID_ROTATIONS.contains(&config.scan.rotate) {
+        return Err(ScanStationError::Config(format!(
+            "invalid scan.rotate {}: expected one of {:?}",
+            config.scan.rotate,
+            crate::pdf::VALID_ROTATIONS
+        )));
+    }
     if config.scan.vendor.trim().is_empty() || has_path_separator(&config.scan.vendor) {
         return Err(ScanStationError::Config(format!(
             "invalid scan.vendor '{}'",
@@ -479,6 +529,16 @@ fn apply_env_overrides(config: &mut AppConfig) -> Result<()> {
     }
     if let Ok(v) = std::env::var("SCAN_TMP_DIR") {
         config.scan.tmp_dir = PathBuf::from(v);
+    }
+    if let Ok(raw) = std::env::var("SCAN_ROTATE") {
+        config.scan.rotate = raw.trim().parse().map_err(|_| {
+            ScanStationError::Config(format!(
+                "invalid SCAN_ROTATE '{raw}': expected 0, 90, 180, or 270"
+            ))
+        })?;
+    }
+    if let Ok(raw) = std::env::var("SCAN_PAGE_ORDER") {
+        config.scan.page_order = raw.parse()?;
     }
     #[allow(irrefutable_let_patterns)]
     if let Ok(v) = std::env::var("SCAN_OUTPUT_DIR")
@@ -757,6 +817,72 @@ path = "/scans"
             std::env::remove_var("SCAN_DPI");
             std::env::remove_var("SCAN_MODE");
         }
+    }
+
+    #[test]
+    fn orientation_defaults_to_rotate_180_reverse() {
+        let config = load_from_str("").unwrap();
+        assert_eq!(config.scan.rotate, 180);
+        assert_eq!(config.scan.page_order, PageOrder::Reverse);
+    }
+
+    #[test]
+    fn parses_orientation_from_toml() {
+        let toml = r#"
+[scan]
+rotate = 90
+page_order = "normal"
+"#;
+        let config = load_from_str(toml).unwrap();
+        assert_eq!(config.scan.rotate, 90);
+        assert_eq!(config.scan.page_order, PageOrder::Normal);
+    }
+
+    #[test]
+    fn rejects_invalid_rotate_in_toml() {
+        let err = load_from_str("[scan]\nrotate = 45\n").unwrap_err();
+        assert!(err.to_string().contains("scan.rotate 45"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_page_order_in_toml() {
+        assert!(load_from_str("[scan]\npage_order = \"sideways\"\n").is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn env_overrides_orientation() {
+        unsafe {
+            std::env::set_var("SCAN_ROTATE", "0");
+            std::env::set_var("SCAN_PAGE_ORDER", "Normal");
+        }
+        let config = load_from_env();
+        unsafe {
+            std::env::remove_var("SCAN_ROTATE");
+            std::env::remove_var("SCAN_PAGE_ORDER");
+        }
+        let config = config.unwrap();
+        assert_eq!(config.scan.rotate, 0);
+        assert_eq!(config.scan.page_order, PageOrder::Normal);
+    }
+
+    #[test]
+    #[serial]
+    fn invalid_orientation_env_returns_error() {
+        unsafe { std::env::set_var("SCAN_ROTATE", "45") };
+        let err = load_from_env().unwrap_err();
+        unsafe { std::env::remove_var("SCAN_ROTATE") };
+        assert!(err.to_string().contains("scan.rotate 45"), "got: {err}");
+
+        unsafe { std::env::set_var("SCAN_ROTATE", "upside-down") };
+        let err = load_from_env().unwrap_err();
+        unsafe { std::env::remove_var("SCAN_ROTATE") };
+        assert!(err.to_string().contains("SCAN_ROTATE"), "got: {err}");
+
+        unsafe { std::env::set_var("SCAN_PAGE_ORDER", "sideways") };
+        let err = load_from_env().unwrap_err();
+        unsafe { std::env::remove_var("SCAN_PAGE_ORDER") };
+        assert!(err.to_string().contains("invalid page order"), "got: {err}");
     }
 
     #[test]

@@ -50,7 +50,8 @@ crates/scan-station/src/
   lib.rs                                # library root
   error.rs                              # ScanStationError enum
   config.rs                             # TOML + ${ENV_VAR} + SCAN_* env overrides
-  scan.rs                               # shell out to sane-scan-pdf
+  scan.rs                               # shell out to sane-scan-pdf, then reorient
+  pdf.rs                                # lossless /Rotate + page-order rewrite (lopdf)
   backends/
     mod.rs                              # Backend trait + Uploader orchestrator + factory
     filesystem.rs                       # atomic temp copy + rename

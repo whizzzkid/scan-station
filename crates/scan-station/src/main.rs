@@ -256,7 +256,9 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scan_station::config::{BackendConfig, FilesystemConfig, RetryConfig, ScanConfig};
+    use scan_station::config::{
+        BackendConfig, FilesystemConfig, PageOrder, RetryConfig, ScanConfig,
+    };
     use std::path::PathBuf;
 
     #[tokio::test]
@@ -320,6 +322,9 @@ mod tests {
             scan: ScanConfig {
                 scan_program: script.to_string_lossy().into_owned(),
                 tmp_dir: tmp_scans.clone(),
+                // The mock emits a stub PDF; orientation is covered in scan.rs.
+                rotate: 0,
+                page_order: PageOrder::Normal,
                 ..ScanConfig::default()
             },
             backends: vec![BackendConfig::Filesystem(FilesystemConfig {
@@ -359,6 +364,9 @@ mod tests {
             scan: ScanConfig {
                 scan_program: script.to_string_lossy().into_owned(),
                 tmp_dir: tmp_scans.clone(),
+                // The mock emits a stub PDF; orientation is covered in scan.rs.
+                rotate: 0,
+                page_order: PageOrder::Normal,
                 ..ScanConfig::default()
             },
             backends: vec![BackendConfig::Filesystem(FilesystemConfig {

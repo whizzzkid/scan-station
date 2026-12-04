@@ -12,6 +12,16 @@ date_format = "%Y-%m-%d-%H%M%S-%3f"
 scan_program = "/app/sane-scan-pdf/scan"
 tmp_dir = "/tmp/scan-station"
 
+# Page orientation applied to the finished PDF (lossless: sets each page's
+# /Rotate and reorders the page tree; image data is never re-encoded).
+#   rotate     — clockwise degrees for every page: 0, 90, 180, or 270
+#   page_order — "normal" keeps the scanner's feed order, "reverse" flips it
+# Defaults (180 + "reverse") correct sheets fed face/top-flipped, which come
+# out upside down with the last sheet's back side first. Use 0 + "normal"
+# to keep the scanner's raw output.
+rotate = 180
+page_order = "reverse"
+
 # --- BACKENDS ---
 # Each [[backends]] entry is an active upload target.
 # Remove or comment out a section to disable that backend.

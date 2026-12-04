@@ -89,6 +89,7 @@ scan-station/
         config.rs               # TOML config + ${ENV_VAR} substitution + validation
         error.rs                # ScanStationError enum
         scan.rs                 # Shell out to sane-scan-pdf
+        pdf.rs                  # Lossless rotate / page-order fix-up (lopdf)
         backends/
           mod.rs                # Backend trait + Uploader orchestrator + factory
           filesystem.rs         # Atomic temp copy + rename
@@ -145,7 +146,7 @@ Configuration resolves across four layers (later layers win):
 1. **Built-in defaults** — Fujitsu, 300 DPI, Color, `/scans`
 2. **TOML file** (`/etc/scan-station/config.toml`) with `${ENV_VAR}` resolved on parsed `toml::Value::String` nodes
 3. **`SCAN_*` environment overrides** — `SCAN_VENDOR`, `SCAN_DPI`, `SCAN_MODE`, `SCAN_FILE_PREFIX`, `SCAN_DATE_FORMAT`,
-   `SCAN_PROGRAM`, `SCAN_TMP_DIR`, `SCAN_OUTPUT_DIR`
+   `SCAN_PROGRAM`, `SCAN_TMP_DIR`, `SCAN_ROTATE`, `SCAN_PAGE_ORDER`, `SCAN_OUTPUT_DIR`
 4. **CLI flags** — `--vendor`, `--dpi`, `--mode`
 
 ```toml
