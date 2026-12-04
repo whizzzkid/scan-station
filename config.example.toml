@@ -27,7 +27,7 @@ path = "/scans"
 # api_url = "https://papra.example.com"
 # api_key = "${PAPRA_API_KEY}"
 # organization_id = "org-123"
-# ocr_language = "eng"
+# ocr_language = "eng"   # ignored by Papra; configure DOCUMENTS_OCR_LANGUAGES on the server
 # [backends.retry]
 # max_retries = 3
 # retry_delay_ms = 2000
@@ -67,3 +67,9 @@ path = "/scans"
 # [backends.retry]
 # max_retries = 3
 # retry_delay_ms = 5000
+
+# Fallback backends: only used when a [[backends]] entry still fails after its
+# retries. Same syntax as [[backends]]. (Retries default to 2 attempts, 2s apart.)
+# [[fallback_backends]]
+# type = "filesystem"
+# path = "/scans/failed"
