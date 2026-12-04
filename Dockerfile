@@ -23,6 +23,7 @@ WORKDIR /app
 #   sane-utils    — scanimage, sane-find-scanner
 #   sane (scanadf only) — extracted without GTK/GIMP deps
 #   scanbd        — button press daemon
+#   time          — page conversion timing in sane-scan-pdf (-v)
 #   tzdata        — timezone support for TZ env var
 #   units         — DPI unit conversion in sane-scan-pdf
 #   usbutils      — lsusb for discover-scanner
@@ -38,6 +39,7 @@ RUN apt-get update && \
       poppler-utils \
       sane-utils \
       scanbd \
+      time \
       tzdata \
       units \
       usbutils \
@@ -56,7 +58,6 @@ RUN apt-get update && \
     #   perl (~48MB): pulled by libsnmp40 -> libsane1, never executed
     #   libsnmp (~6MB): SNMP not used for local USB scanning
     #   poppler-data (~13MB): CJK CMap files not needed for scanned PDFs
-    #   libicu (~36MB): Unicode data, not needed at runtime for pdfunite
     dpkg --force-depends --purge \
       perl perl-modules-5.36 libperl5.36 \
       libsnmp40 libsnmp-base \
@@ -80,14 +81,11 @@ RUN apt-get update && \
 COPY --from=builder /build/target/release/scan-station /usr/local/bin/scan-station
 COPY --from=builder /build/target/release/discover-scanner /usr/local/bin/discover-scanner
 
-# Copy scanbd config
+# Create runtime directories and install scanbd configuration + scripts
+RUN mkdir -p /etc/scanbd/scripts /scans /etc/scan-station
 COPY conf/scanbd.conf /etc/scanbd/scanbd.conf
-
-# Create scanbd trigger script and directories
-RUN mkdir -p /etc/scanbd/scripts /scans /etc/scan-station && \
-    printf '#!/bin/sh\nexec scan-station scan\n' \
-      > /etc/scanbd/scripts/scan-station && \
-    chmod +x /etc/scanbd/scripts/scan-station
+COPY --chmod=0755 conf/start-scanbd /usr/local/bin/start-scanbd
+COPY --chmod=0755 conf/scanbd-trigger /etc/scanbd/scripts/scan-station
 
 # Works out of the box with just env vars — no config file required.
 # For multi-backend setups, mount a TOML config at /etc/scan-station/config.toml
@@ -105,5 +103,5 @@ RUN mkdir -p /etc/scanbd/scripts /scans /etc/scan-station && \
 ENV TZ=Etc/UTC
 VOLUME ["/scans", "/etc/scan-station"]
 
-# Discover scanner, then start scanbd daemon
-CMD ["sh", "-c", "discover-scanner && scanbd -d1 -f"]
+# Persist container env vars for scanbd, discover USB scanner, and start scanbd
+CMD ["/usr/local/bin/start-scanbd"]
