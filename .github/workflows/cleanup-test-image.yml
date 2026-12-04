@@ -1,63 +1,103 @@
-name: Cleanup test image on PR merge
+name: Cleanup test images
 
 on:
   pull_request:
     types: [closed]
   delete:
+  schedule:
+    - cron: "17 6 * * 1" # weekly sweep for orphans left by force-pushes / re-tags
+  workflow_dispatch:
 
 permissions:
   packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: Derive tag to delete
-        id: meta
-        env:
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          EVENT_REF: ${{ github.event.ref }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
-            BRANCH="${PR_HEAD_REF}"
-          else
-            BRANCH="${EVENT_REF}"
-          fi
-          TAG=$(echo "${BRANCH}" | sed 's|/|-|g')
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Cleaning up test image tag: ${TAG}"
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Delete test image from GHCR
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Delete branch tag and prune orphaned versions
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          EVENT_REF: ${{ github.event.ref }}
+          # Untagged versions younger than this may be per-arch digests of a build
+          # whose multi-arch index has not been published yet.
+          MIN_ORPHAN_AGE_HOURS: "24"
         run: |
-          PACKAGE_NAME=$(echo "${REPO}" | cut -d'/' -f2)
-          OWNER=$(echo "${REPO}" | cut -d'/' -f1)
-          DELETED=0
+          set -euo pipefail
+          OWNER="${REPO%%/*}"
+          PACKAGE="${REPO#*/}"
 
-          # Try user endpoint first, fall back to org endpoint
+          # Personal accounts and orgs use different package endpoints.
+          BASE=""
           for OWNER_TYPE in users orgs; do
-            VERSION_IDS=$(gh api --paginate \
-              "/${OWNER_TYPE}/${OWNER}/packages/container/${PACKAGE_NAME}/versions" \
-              --jq ".[] | select((.metadata.container.tags // []) | index(\"${TAG}\")) | .id" \
-              2>/dev/null || true)
-
-            if [ -n "${VERSION_IDS}" ]; then
-              for VERSION_ID in ${VERSION_IDS}; do
-                echo "Deleting package version ${VERSION_ID} (tag: ${TAG}) via /${OWNER_TYPE}/"
-                if gh api \
-                  --method DELETE \
-                  "/${OWNER_TYPE}/${OWNER}/packages/container/${PACKAGE_NAME}/versions/${VERSION_ID}"; then
-                  DELETED=1
-                fi
-              done
-              [ "${DELETED}" -eq 1 ] && break
+            if gh api "/${OWNER_TYPE}/${OWNER}/packages/container/${PACKAGE}" > /dev/null 2>&1; then
+              BASE="/${OWNER_TYPE}/${OWNER}/packages/container/${PACKAGE}"
+              break
             fi
           done
-
-          if [ "${DELETED}" -eq 0 ]; then
-            echo "No package version found with tag: ${TAG}"
+          if [ -z "${BASE}" ]; then
+            echo "Package ${PACKAGE} not found (or token lacks access); nothing to clean."
+            exit 0
           fi
+
+          list_versions() {
+            gh api --paginate "${BASE}/versions" \
+              --jq '.[] | [.id, .name, .created_at, ((.metadata.container.tags // []) | join(","))] | @tsv'
+          }
+
+          # 1. Delete the closed/deleted branch's tag (same sanitizing as test-image.yml).
+          BRANCH=""
+          case "${EVENT_NAME}" in
+            pull_request) BRANCH="${PR_HEAD_REF}" ;;
+            delete) BRANCH="${EVENT_REF}" ;;
+          esac
+          if [ -n "${BRANCH}" ]; then
+            TAG=$(printf '%s' "${BRANCH}" | sed 's|[^A-Za-z0-9_.-]|-|g' | cut -c1-128)
+            case "${TAG}" in
+              latest|[0-9]*.[0-9]*.[0-9]*) echo "Refusing to delete release tag ${TAG}"; exit 1 ;;
+            esac
+            while IFS=$'\t' read -r ID _ _ TAGS; do
+              if [[ ",${TAGS}," == *",${TAG},"* ]]; then
+                echo "Deleting version ${ID} (tags: ${TAGS})"
+                gh api --method DELETE "${BASE}/versions/${ID}"
+              fi
+            done < <(list_versions)
+          fi
+
+          # 2. Prune untagged versions no tagged index references: per-arch and
+          #    attestation manifests of deleted or re-pushed tags.
+          VERSIONS=$(list_versions)
+          REFERENCED=$(mktemp)
+          while IFS=$'\t' read -r _ DIGEST _ TAGS; do
+            [ -n "${TAGS}" ] || continue
+            docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" \
+              | jq -r '.manifests[]?.digest' >> "${REFERENCED}"
+          done <<< "${VERSIONS}"
+
+          CUTOFF=$(date -u -d "-${MIN_ORPHAN_AGE_HOURS} hours" +%Y-%m-%dT%H:%M:%SZ)
+          PRUNED=0
+          while IFS=$'\t' read -r ID DIGEST CREATED TAGS; do
+            [ -n "${ID}" ] && [ -n "${DIGEST}" ] || continue
+            [ -z "${TAGS}" ] || continue
+            [[ "${CREATED}" < "${CUTOFF}" ]] || continue
+            grep -qxF "${DIGEST}" "${REFERENCED}" && continue
+            echo "Pruning orphan ${ID} (${DIGEST}, created ${CREATED})"
+            gh api --method DELETE "${BASE}/versions/${ID}"
+            PRUNED=$((PRUNED + 1))
+          done <<< "${VERSIONS}"
+          echo "Pruned ${PRUNED} orphaned version(s)."
