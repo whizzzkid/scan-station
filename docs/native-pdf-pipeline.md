@@ -137,7 +137,8 @@ Debian. Under 50MB *on disk* needs phase 4.
 - **Feature loss:** OCR (`--ocr`) and `unpaper` are not used today and are out of scope; document that they would need
   the legacy engine.
 
-## ❓ Open questions
+## ✅ Decisions
 
-- Keep the legacy `sane-scan-pdf` engine indefinitely (larger "full" image variant) or remove it in phase 3?
-- JPEG quality default: 85, or match `ps2pdf`'s output size for typical documents?
+- **Legacy engine:** remove `sane-scan-pdf` in Phase 3, together with ImageMagick, Ghostscript, netpbm, and poppler.
+  There is no "full" image variant. OCR and `unpaper` stay unsupported.
+- **JPEG quality:** default 85, configurable via `[scan] jpeg_quality` / `SCAN_JPEG_QUALITY`.
