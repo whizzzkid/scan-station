@@ -11,7 +11,7 @@ use crate::error::{Result, ScanStationError};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use std::cell::{Cell, RefCell};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use tokio::process::Command;
@@ -83,14 +83,21 @@ pub async fn run(config: &ScanConfig, output: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Page directories older than this are leftovers from a killed run (`Drop`
+/// never ran). Younger ones may belong to a scan still in progress.
+const STALE_BATCH_DIR_AGE: std::time::Duration = std::time::Duration::from_hours(1);
+
 /// Temporary page directory, removed on drop so no exit path leaks pages.
 struct BatchDir(PathBuf);
 
 impl BatchDir {
     async fn create(path: PathBuf) -> Result<Self> {
-        // A stale directory from a crashed run would add its pages to this scan.
+        // A same-named directory from a crashed run would add its pages to this scan.
         if tokio::fs::metadata(&path).await.is_ok() {
             tokio::fs::remove_dir_all(&path).await?;
+        }
+        if let Some(parent) = path.parent() {
+            sweep_stale_batch_dirs(parent, STALE_BATCH_DIR_AGE).await;
         }
         tokio::fs::create_dir_all(&path).await?;
         Ok(Self(path))
@@ -98,6 +105,33 @@ impl BatchDir {
 
     fn path(&self) -> &Path {
         &self.0
+    }
+}
+
+/// Best-effort removal of `*.pages` directories older than `max_age` in `dir`.
+async fn sweep_stale_batch_dirs(dir: &Path, max_age: std::time::Duration) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let is_stale = path.extension().is_some_and(|ext| ext == "pages")
+            && entry.metadata().await.is_ok_and(|meta| {
+                meta.is_dir()
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age >= max_age)
+            });
+        if is_stale {
+            match tokio::fs::remove_dir_all(&path).await {
+                Ok(()) => tracing::info!(path = %path.display(), "removed stale page directory"),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), "failed to remove stale page directory: {e}");
+                }
+            }
+        }
     }
 }
 
@@ -357,6 +391,26 @@ impl PnmReader {
         let row_bytes = header
             .row_bytes()
             .ok_or_else(|| pnm_error(path, &"image row size overflows"))?;
+        // Check the raster fits in the file before sizing the row buffer from
+        // the header, so a corrupt header fails cleanly instead of aborting on
+        // a huge allocation.
+        let body_len = reader
+            .get_ref()
+            .metadata()
+            .and_then(|meta| Ok(meta.len().saturating_sub(reader.stream_position()?)))
+            .map_err(|e| pnm_error(path, &e))?;
+        let expected = u64::try_from(row_bytes)
+            .ok()
+            .and_then(|row| row.checked_mul(u64::from(header.height)));
+        if expected.is_none_or(|needed| needed > body_len) {
+            return Err(pnm_error(
+                path,
+                &format!(
+                    "truncated: {}x{} image needs more than the {body_len} bytes present",
+                    header.width, header.height
+                ),
+            ));
+        }
         Ok(Self {
             path: path.to_path_buf(),
             reader,
@@ -854,7 +908,7 @@ mod tests {
 
         let err = white_percent(&page).unwrap_err().to_string();
         assert!(
-            err.contains("truncated: expected 3 rows, got 1"),
+            err.contains("truncated: 4x3 image needs more"),
             "got: {err}"
         );
         let err = encode_page(&page, 85).err().unwrap().to_string();
@@ -867,16 +921,50 @@ mod tests {
     }
 
     #[test]
-    fn rejects_rows_too_large_for_memory_and_jpeg() {
+    fn huge_header_fails_cleanly_before_allocating() {
         let dir = tempfile::tempdir().unwrap();
-        let page = write(dir.path(), "page-0001.pnm", b"P5 65536 1 255\n");
+        for (name, bytes) in [
+            ("p6.pnm", &b"P6 4294967295 4294967295 65535\n"[..]),
+            ("p4.pnm", b"P4 4294967295 1\n\x00"),
+        ] {
+            let page = write(dir.path(), name, bytes);
+            let err = white_percent(&page).unwrap_err().to_string();
+            assert!(
+                err.contains("truncated") || err.contains("overflows"),
+                "{name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn reader_errors_if_the_file_shrinks_mid_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // Larger than BufReader's 8 KiB buffer so later rows hit the file.
+        let page = write(dir.path(), "page-0001.pnm", &gray(1000, 100, 0));
+        let mut reader = PnmReader::open(&page).unwrap();
+        std::fs::write(&page, b"P5 1000 100 255\n").unwrap();
+        let err = (0..100)
+            .find_map(|_| reader.next_row().err())
+            .expect("a shrunken file must fail mid-read")
+            .to_string();
+        assert!(err.contains("truncated: expected 100 rows"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_rows_too_large_for_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"P5 65536 1 255\n".to_vec();
+        bytes.resize(bytes.len() + 65536, 0);
+        let page = write(dir.path(), "page-0001.pnm", &bytes);
         let err = encode_page(&page, 85).err().unwrap().to_string();
         assert!(
             err.contains("width 65536 exceeds the JPEG limit"),
             "got: {err}"
         );
 
-        let page = write(dir.path(), "page-0002.pnm", b"P6 1 65536 255\n");
+        let mut bytes = b"P6 1 65536 255\n".to_vec();
+        bytes.resize(bytes.len() + 3 * 65536, 0);
+        let page = write(dir.path(), "page-0002.pnm", &bytes);
         let err = encode_page(&page, 85).err().unwrap().to_string();
         assert!(
             err.contains("height 65536 exceeds the JPEG limit"),
@@ -1338,6 +1426,25 @@ mod tests {
             1,
             "stale page must not be included"
         );
+    }
+
+    #[tokio::test]
+    async fn sweeps_only_old_page_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("scan-old.pages");
+        let other = tmp.path().join("notes");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        sweep_stale_batch_dirs(tmp.path(), std::time::Duration::from_hours(1)).await;
+        assert!(
+            old.exists(),
+            "a fresh page dir may belong to a running scan"
+        );
+
+        sweep_stale_batch_dirs(tmp.path(), std::time::Duration::ZERO).await;
+        assert!(!old.exists(), "old page dir is removed");
+        assert!(other.exists(), "non-.pages dirs are untouched");
     }
 
     #[tokio::test]

@@ -37,13 +37,10 @@ pub async fn run(config: &ScanConfig) -> Result<PathBuf> {
 
     match config.engine {
         Engine::SaneScanPdf => run_sane_scan_pdf(config, &tmp_file).await?,
-        Engine::Native => {
-            // Native output is already ordered and rotated; no reorient pass.
-            if let Err(e) = crate::pipeline::run(config, &tmp_file).await {
-                let _ = tokio::fs::remove_file(&tmp_file).await;
-                return Err(e);
-            }
-        }
+        // Native output is already ordered and rotated; no reorient pass. It
+        // only creates tmp_file by a final rename, so on error there is
+        // nothing of its own to remove (a file there predates this run).
+        Engine::Native => crate::pipeline::run(config, &tmp_file).await?,
     }
 
     let size_bytes = tokio::fs::metadata(&tmp_file).await.map_or(0, |m| m.len());
@@ -398,6 +395,27 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, [pdf.file_name().unwrap()], "only the PDF remains");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_engine_failure_keeps_a_preserved_scan_at_the_same_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = ScanConfig {
+            // Coarse timestamp: a later scan reuses an earlier scan's name.
+            date_format: "%Y".into(),
+            ..native_config(tmp.path(), false)
+        };
+        std::fs::create_dir_all(&config.tmp_dir).unwrap();
+        let preserved = config.tmp_dir.join(generate_filename(&config));
+        std::fs::write(&preserved, b"%PDF-1.5 upload failed earlier").unwrap();
+
+        run(&config).await.unwrap_err();
+
+        assert_eq!(
+            std::fs::read(&preserved).unwrap(),
+            b"%PDF-1.5 upload failed earlier"
+        );
     }
 
     #[cfg(unix)]
