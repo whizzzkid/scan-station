@@ -74,6 +74,8 @@ environment:
 | `SCAN_OUTPUT_DIR` | `/scans` | Filesystem backend output path |
 | `SCAN_PROGRAM` | `/app/sane-scan-pdf/scan` | Path to scan engine |
 | `SCAN_TMP_DIR` | `/tmp/scan-station` | Temp directory |
+| `SCAN_ROTATE` | `180` | Clockwise page rotation: `0`, `90`, `180`, or `270` (`[scan] rotate`) |
+| `SCAN_PAGE_ORDER` | `reverse` | `normal` (feed order) or `reverse` (`[scan] page_order`) |
 
 ### TOML Config File (for multi-backend setups)
 

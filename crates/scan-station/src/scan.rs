@@ -1,4 +1,4 @@
-use crate::config::ScanConfig;
+use crate::config::{PageOrder, ScanConfig};
 use crate::error::{Result, ScanStationError};
 use std::path::PathBuf;
 use tokio::process::Command;
@@ -92,6 +92,7 @@ pub async fn run(config: &ScanConfig) -> Result<PathBuf> {
                 size_bytes = meta.len(),
                 "scan completed"
             );
+            reorient(config, &tmp_file).await?;
             Ok(tmp_file)
         }
         Ok(_) => {
@@ -106,6 +107,22 @@ pub async fn run(config: &ScanConfig) -> Result<PathBuf> {
             tmp_file.display()
         ))),
     }
+}
+
+/// Apply the configured rotation and page order; on failure the PDF is
+/// removed so a half-processed scan is never uploaded.
+async fn reorient(config: &ScanConfig, pdf: &std::path::Path) -> Result<()> {
+    let path = pdf.to_path_buf();
+    let rotate = config.rotate;
+    let reverse = config.page_order == PageOrder::Reverse;
+    let outcome = tokio::task::spawn_blocking(move || crate::pdf::reorient(&path, rotate, reverse))
+        .await
+        .map_err(|e| ScanStationError::Scan(format!("reorient task failed: {e}")))
+        .and_then(|r| r);
+    if outcome.is_err() {
+        let _ = tokio::fs::remove_file(pdf).await;
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -188,5 +205,115 @@ mod tests {
 
         let err = run(&config).await.unwrap_err();
         assert!(err.to_string().contains("produced no PDF"), "got: {err}");
+    }
+
+    /// Write a mock scan program that copies `fixture` to the `-o` path.
+    #[cfg(unix)]
+    fn mock_scanner(dir: &Path, fixture: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("mock-scan.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then cp '{}' \"$2\"; shift 2; else shift; fi\ndone\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn two_page_pdf(path: &Path) {
+        use lopdf::{Document, Object, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let kids: Vec<Object> = ["first", "second"]
+            .iter()
+            .map(|label| {
+                doc.add_object(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                    "Label" => Object::string_literal(*label),
+                })
+                .into()
+            })
+            .collect();
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        doc.save(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_applies_default_orientation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = tmp.path().join("fixture.pdf");
+        two_page_pdf(&fixture);
+        let config = ScanConfig {
+            scan_program: mock_scanner(tmp.path(), &fixture),
+            tmp_dir: tmp.path().join("out"),
+            ..ScanConfig::default()
+        };
+
+        let pdf = run(&config).await.unwrap();
+
+        let doc = lopdf::Document::load(&pdf).unwrap();
+        let pages: Vec<(Vec<u8>, i64)> = doc
+            .get_pages()
+            .into_values()
+            .map(|id| {
+                let page = doc.get_dictionary(id).unwrap();
+                (
+                    page.get(b"Label").unwrap().as_str().unwrap().to_vec(),
+                    page.get(b"Rotate").unwrap().as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(pages, [(b"second".to_vec(), 180), (b"first".to_vec(), 180)]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_removes_pdf_when_reorient_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = tmp.path().join("fixture.pdf");
+        std::fs::write(&fixture, b"%PDF-1.4\nnot really\n").unwrap();
+        let config = ScanConfig {
+            scan_program: mock_scanner(tmp.path(), &fixture),
+            tmp_dir: tmp.path().join("out"),
+            ..ScanConfig::default()
+        };
+
+        let err = run(&config).await.unwrap_err();
+
+        assert!(err.to_string().contains("failed to parse"), "got: {err}");
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path().join("out")).unwrap().collect();
+        assert!(leftovers.is_empty(), "got: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_skips_reorient_when_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = tmp.path().join("fixture.pdf");
+        std::fs::write(&fixture, b"%PDF-1.4\nnot really\n").unwrap();
+        let config = ScanConfig {
+            scan_program: mock_scanner(tmp.path(), &fixture),
+            tmp_dir: tmp.path().join("out"),
+            rotate: 0,
+            page_order: PageOrder::Normal,
+            ..ScanConfig::default()
+        };
+
+        let pdf = run(&config).await.unwrap();
+
+        assert_eq!(std::fs::read(pdf).unwrap(), b"%PDF-1.4\nnot really\n");
     }
 }
