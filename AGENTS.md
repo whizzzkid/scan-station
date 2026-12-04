@@ -72,8 +72,8 @@ conf/
 Dockerfile                              # multi-stage build, no baked config
 .github/workflows/
   ci.yml                                # tests, pedantic clippy, Docker pipeline smoke tests
-  test-image.yml                        # branch Docker image for device testing
-  cleanup-test-image.yml                # delete test image on PR close / branch delete
+  test-image.yml                        # branch Docker image for device testing + sticky PR comment
+  cleanup-test-image.yml                # delete branch tag + prune orphaned manifests (PR close / delete / weekly)
   release.yml                           # auto-semver, Docker, binary artifacts
 ```
 

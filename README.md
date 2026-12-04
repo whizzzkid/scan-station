@@ -50,6 +50,10 @@ ready to copy to your server.
 3. **Environment variables** — `SCAN_*` env vars override scan settings (`SCAN_OUTPUT_DIR` overrides single-dir output)
 4. **CLI flags** — `--vendor`, `--dpi`, `--mode` override all of the above
 
+> **Upgrading from the shell-script image:** the old lowercase env vars (`vendor`, `dpi`, `mode`) are no longer
+> read. Rename them to `SCAN_VENDOR`, `SCAN_DPI`, and `SCAN_MODE`, otherwise the image silently falls back to the
+> defaults (and a non-Fujitsu scanner is not found at startup).
+
 ### Environment Variables (simplest)
 
 Customize scan settings without any config file:
@@ -66,7 +70,8 @@ environment:
 
 | Env Var | Default | Description |
 |---------|---------|-------------|
-| `SCAN_VENDOR` | `fujitsu` | Scanner vendor for `discover-scanner` and `sane-scan-pdf` |
+| `SCAN_VENDOR` | `fujitsu` | SANE backend name for `discover-scanner` and `sane-scan-pdf` |
+| `SCAN_USB_MATCH` | *(vendor)* | `discover-scanner` lsusb matcher: description substring or `vvvv[:pppp]` |
 | `SCAN_DPI` | `300` | Scan resolution (positive integer) |
 | `SCAN_MODE` | `Color` | `Color`, `Gray`, or `Lineart` |
 | `SCAN_FILE_PREFIX` | `scan` | Filename prefix |
@@ -124,6 +129,11 @@ retry_delay_ms = 2000    # default: 2000
    treated as saved (a warning is logged) and the temporary PDF is removed.
 4. If no fallback accepted the file (or none is configured), the PDF is kept in `tmp_dir` and the log prints the
    `scan-station upload <path>` command to re-send it.
+   - `tmp_dir` (`/tmp/scan-station`) is **not a volume** by default, so kept scans are lost when the container is
+     recreated. Mount it (for example `./failed-scans:/tmp/scan-station`) to keep them across updates.
+   - `scan-station upload` re-sends to **every** configured backend, including ones that already succeeded. Papra
+     treats the duplicate as success and Paperless rejects it as a duplicate, but S3 overwrites and Google Drive
+     stores a second copy.
 
 ```toml
 [[backends]]
@@ -169,7 +179,7 @@ type = "papra"
 api_url = "https://papra.example.com"
 api_key = "${PAPRA_API_KEY}"
 organization_id = "org-12345"
-ocr_language = "eng"
+# ocr_language is ignored by Papra; configure DOCUMENTS_OCR_LANGUAGES on the server
 
 [backends.retry]
 max_retries = 3
@@ -295,23 +305,26 @@ Uploads to a Google Drive folder using a service account.
 type = "google_drive"
 credentials_file = "/etc/scan-station/gcloud-sa.json"
 folder_id = "1ABCdef_ghijklmnop"
-
-[backends.retry]
-max_retries = 3
-retry_delay_ms = 5000
 ```
 
 | Field | Required | Description |
 |-------|----------|-------------|
 | `credentials_file` | yes | Path to service account JSON key file |
-| `folder_id` | yes | Google Drive folder ID to upload into |
+| `folder_id` | yes | ID of a folder **inside a Shared Drive** to upload into |
+
+> **Retries default to 0 for Google Drive.** Drive's upload has no idempotency key, so a retry after a lost
+> response (for example a timeout after Drive already stored the file) creates a duplicate. Set
+> `[backends.retry] max_retries` explicitly if duplicates are acceptable, or pair Drive with a
+> `[[fallback_backends]]` entry instead.
 
 **Setup:**
 
 1. Create a service account in [Google Cloud Console](https://console.cloud.google.com/iam-admin/serviceaccounts)
 2. Enable the Google Drive API
 3. Download the JSON key file
-4. Share the target Drive folder with the service account email
+4. Create (or pick) a **Shared Drive**, add the service account email as a *Content manager*, and use a folder in
+   it as `folder_id`. A folder in a personal My Drive does not work: service accounts have no storage quota, so
+   uploads there fail with `403 storageQuotaExceeded`.
 5. Mount the key file into Docker:
 
 ```yaml
@@ -400,14 +413,20 @@ scan-station --config config.toml upload /path/to/document.pdf
 scan-station --config config.toml validate
 ```
 
-The `discover-scanner` binary detects USB scanners (`--vendor` -> `SCAN_VENDOR` -> `[scan] vendor` -> `fujitsu`):
+The `discover-scanner` binary detects USB scanners. The SANE backend name comes from `--vendor` -> `SCAN_VENDOR` ->
+`[scan] vendor` -> `fujitsu`. The `lsusb` matcher comes from `--usb-match` -> `SCAN_USB_MATCH` -> `[scan] usb_match`
+-> the backend name:
 
 ```sh
 # Auto-detect scanner
 discover-scanner
 
-# Specify vendor explicitly
-discover-scanner --vendor canon
+# Specify the SANE backend explicitly
+discover-scanner --vendor canon_dr
+
+# Backend name not in the lsusb description? Match by description or USB ID instead
+discover-scanner --vendor canon_dr --usb-match "Canon Electronics"
+discover-scanner --vendor canon_dr --usb-match 1083:1660
 ```
 
 ## Building from Source
@@ -440,11 +459,15 @@ This is a duplex scanner (scans both sides at once) with a gravity-fed tray and 
 
 ### Non-Fujitsu Scanners
 
-Set `SCAN_VENDOR=canon` in Docker environment, set `vendor` in `[scan]`, or pass `--vendor` to `discover-scanner`:
+`vendor` is the **SANE backend name** (it names `/etc/sane.d/<vendor>.conf` and is passed to the scanner as the
+device), for example `canon_dr`, `epsonds`, or `epjitsu`. By default `discover-scanner` also looks for that name in
+the `lsusb` description. Backend names rarely appear there, so set `usb_match` as well: a description substring or
+a USB ID (`vvvv` or `vvvv:pppp`, as shown by `lsusb`).
 
 ```toml
 [scan]
-vendor = "canon"
+vendor = "canon_dr"
+usb_match = "1083"   # or "Canon Electronics"; env: SCAN_USB_MATCH
 ```
 
 ## CI/CD
@@ -452,9 +475,12 @@ vendor = "canon"
 | Workflow | Trigger | What it does |
 |----------|---------|------------|
 | `ci.yml` | Every PR + push to `main` | `cargo test`, `cargo fmt --check`, `cargo clippy -D clippy::pedantic`, Docker pipeline smoke tests |
-| `test-image.yml` | Push to non-`main` branches | Builds multi-arch Docker image tagged with branch name for device testing |
-| `cleanup-test-image.yml` | PR close + branch delete | Deletes branch-tagged test image from `ghcr.io` |
-| `release.yml` | Push to `main` | Auto-semver via `release-please`, Docker image (`:latest` + `:version`), binary artifacts |
+| `test-image.yml` | Push to non-`main` branches, PR open | Builds a multi-arch image tagged `ghcr.io/whizzzkid/scan-station:<branch>` (`/` and other non-tag characters become `-`) on native amd64/arm64 runners, then posts or updates one comment on the PR with the `docker pull` command and pinned digest |
+| `cleanup-test-image.yml` | PR close, branch delete, weekly | Deletes the branch's tag, then prunes untagged per-arch/attestation manifests that no tagged image references (older than 24h) |
+| `release.yml` | Push to `main` | `release-please` keeps a release PR open; merging it tags `vX.Y.Z`, creates the GitHub release, and publishes `:latest` + `:X.Y.Z` images and binaries |
+
+> **Release prerequisite:** enable *Settings → Actions → General → Allow GitHub Actions to create and approve
+> pull requests*, or `release-please` cannot open its release PR with `GITHUB_TOKEN`.
 
 To test a branch on your device:
 
