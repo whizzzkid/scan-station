@@ -61,11 +61,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy (default features)
-        run: cargo clippy --workspace -- -D warnings
+      - name: Clippy (default features, pedantic)
+        run: cargo clippy --workspace --all-targets -- -D clippy::pedantic -D warnings
 
-      - name: Clippy (all backends)
-        run: cargo clippy --workspace --features all-backends -- -D warnings
+      - name: Clippy (all backends, pedantic)
+        run: cargo clippy --workspace --features all-backends --all-targets -- -D clippy::pedantic -D warnings
 
   docker:
     runs-on: ubuntu-latest
@@ -85,7 +85,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify binaries and runtime pipelineruntime pipeline
+      - name: Verify binaries and runtime pipeline
         run: |
           echo "=== scan-station --help ==="
           docker run --rm scan-station:test scan-station --help

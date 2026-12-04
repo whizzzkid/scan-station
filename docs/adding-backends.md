@@ -1,9 +1,9 @@
 # Adding a New Backend
 
-This guide walks through adding a new upload backend to scan-station.
-Every backend is just an HTTP request — no SDKs needed.
+This guide walks through adding a new upload backend to `scan-station`. Every backend is a raw HTTP or filesystem
+operation — no cloud SDKs needed.
 
-## Step 1: Add Feature Flag to Cargo.toml
+## Step 1: Add Feature Flag to `Cargo.toml`
 
 In `crates/scan-station/Cargo.toml`:
 
@@ -22,7 +22,7 @@ all-backends = ["filesystem", "http-backends", "cloud-backends", "my_backend"]
 
 ## Step 2: Add Config Struct
 
-In `crates/scan-station/src/config.rs`:
+In `crates/scan-station/src/config.rs` (redact secrets in `Debug`):
 
 ```rust
 // Add to the BackendConfig enum:
@@ -31,24 +31,34 @@ MyBackend(MyBackendConfig),
 
 // Add the config struct:
 #[cfg(feature = "my_backend")]
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct MyBackendConfig {
     pub api_url: String,
     pub api_key: String,
-    // Add fields as needed. Use Option<T> for optional fields.
 
     #[serde(default)]
     pub retry: RetryConfig,
+}
+
+#[cfg(feature = "my_backend")]
+impl std::fmt::Debug for MyBackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MyBackendConfig")
+            .field("api_url", &self.api_url)
+            .field("api_key", &"[REDACTED]")
+            .field("retry", &self.retry)
+            .finish()
+    }
 }
 ```
 
 ## Step 3: Create Backend Implementation
 
-Create `crates/scan-station/src/backends/my_backend.rs`:
+Create `crates/scan-station/src/backends/my_backend.rs` (module gating happens on `pub mod my_backend` in
+`backends/mod.rs`):
 
 ```rust
-#![cfg(feature = "my_backend")]
-
+use crate::backends::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT};
 use crate::config::MyBackendConfig;
 use crate::error::{Result, ScanStationError};
 use async_trait::async_trait;
@@ -61,13 +71,36 @@ pub struct MyBackend {
     api_key: String,
 }
 
+impl std::fmt::Debug for MyBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MyBackend")
+            .field("api_url", &self.api_url)
+            .field("api_key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
 impl MyBackend {
+    /// Construct a [`MyBackend`] from configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanStationError::Config`] if required fields are empty or
+    /// building the HTTP client fails.
     pub fn new(config: &MyBackendConfig) -> Result<Self> {
+        if config.api_url.trim().is_empty() || config.api_key.trim().is_empty() {
+            return Err(ScanStationError::Config(
+                "my_backend: api_url and api_key must not be empty".into(),
+            ));
+        }
+
         let client = Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
             .build()
-            .map_err(|e| ScanStationError::Config(
-                format!("my_backend: failed to build HTTP client: {e}")
-            ))?;
+            .map_err(|e| {
+                ScanStationError::Config(format!("my_backend: failed to build HTTP client: {e}"))
+            })?;
 
         Ok(Self {
             client,
@@ -79,7 +112,7 @@ impl MyBackend {
 
 #[async_trait]
 impl super::Backend for MyBackend {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "my_backend"
     }
 
@@ -99,12 +132,11 @@ impl super::Backend for MyBackend {
                 source: format!("mime error: {e}").into(),
             })?;
 
-        let form = reqwest::multipart::Form::new()
-            .part("file", file_part);
-
+        let form = reqwest::multipart::Form::new().part("file", file_part);
         let url = format!("{}/upload", self.api_url);
 
-        let resp = self.client
+        let resp = self
+            .client
             .post(&url)
             .bearer_auth(&self.api_key)
             .multipart(form)
@@ -128,7 +160,6 @@ impl super::Backend for MyBackend {
     }
 
     async fn validate(&self) -> Result<()> {
-        // Optional: test connectivity at startup
         Ok(())
     }
 }
@@ -207,7 +238,7 @@ BackendConfig::MyBackend(c) => c.retry.clone(),
 
 ## Step 5: Add Example Config
 
-In `config.example.toml`:
+In `config.example.toml` and `example/config.toml`:
 
 ```toml
 # [[backends]]
@@ -222,26 +253,24 @@ In `config.example.toml`:
 ## Step 6: Verify
 
 ```sh
-# Build with your feature
+# Build and test with your feature
 cargo build -p scan-station --features my_backend
-
-# Run tests
 cargo test -p scan-station --features my_backend
 
-# Verify all-backends still works
+# Verify all-backends and pedantic clippy
 cargo test -p scan-station --features all-backends
+cargo clippy --workspace --features all-backends --all-targets -- -D clippy::pedantic -D warnings
 ```
 
 ## Checklist
 
-- [ ] Feature flag added to `Cargo.toml`
-- [ ] Feature added to `all-backends` aggregate
-- [ ] Config struct added to `config.rs` with `#[cfg(feature)]`
+- [ ] Feature flag added to `Cargo.toml` and `all-backends`
+- [ ] HTTP timeout constants `HTTP_CONNECT_TIMEOUT` / `HTTP_REQUEST_TIMEOUT` feature-gated if HTTP-backed
+- [ ] Config struct added to `config.rs` with `#[cfg(feature)]` and redacted `Debug`
 - [ ] `BackendConfig` enum variant added
-- [ ] Backend implementation file created with `#[cfg(feature)]`
-- [ ] `Backend` trait implemented (name, upload, optionally validate)
-- [ ] Factory match arm added in `backends/mod.rs`
-- [ ] Retry config extraction match arm added
-- [ ] Tests written (wiremock for HTTP, tempfile for filesystem)
-- [ ] Example config added to `config.example.toml`
-- [ ] README.md updated
+- [ ] Backend implementation created and gated via `#[cfg(feature)] pub mod` in `backends/mod.rs`
+- [ ] `Backend` trait implemented (`name`, `upload`, optionally `validate`)
+- [ ] Factory and `extract_retry_configs` match arms added in `backends/mod.rs`
+- [ ] Tests written (`wiremock` for HTTP, `tempfile` for filesystem)
+- [ ] Example config added to `config.example.toml` and `example/config.toml`
+- [ ] `README.md` updated
