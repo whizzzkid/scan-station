@@ -8,7 +8,7 @@ vendor = "fujitsu"
 dpi = 300
 mode = "Color"
 file_prefix = "scan"
-date_format = "%Y-%m-%d-%H%M%S-%3f-%Z"
+date_format = "%Y-%m-%d-%H%M%S-%3f"
 scan_program = "/app/sane-scan-pdf/scan"
 tmp_dir = "/tmp/scan-station"
 
@@ -33,10 +33,15 @@ path = "/scans"
 # retry_delay_ms = 2000
 
 # Uncomment to enable Paperless-NGX uploads:
+# (correspondent, document_type, and tags take integer IDs from Paperless-NGX)
 # [[backends]]
 # type = "paperless"
 # api_url = "https://paperless.example.com"
 # token = "${PAPERLESS_TOKEN}"
+# title = "Scanned Document"
+# correspondent = 1
+# document_type = 2
+# tags = [1, 2]
 # [backends.retry]
 # max_retries = 3
 # retry_delay_ms = 2000

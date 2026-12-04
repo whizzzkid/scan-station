@@ -2,81 +2,77 @@
 
 ## Overview
 
-scan-station is a headless document scanning server designed to run on
-resource-constrained single-board computers (Raspberry Pi, DietPi). It
-detects a physical scanner button press, produces a PDF, and ships it to
-one or more configured backends in parallel.
+`scan-station` is a headless document scanning server designed to run on resource-constrained single-board computers
+(Raspberry Pi, DietPi). It detects a physical scanner button press, produces a PDF, and uploads it to one or more
+configured backends in parallel.
 
 ## System Flow
 
-```
-┌──────────────┐     button      ┌────────┐    trigger     ┌──────────────────┐
-│  USB Scanner │ ──── press ───▶ │ scanbd │ ─────────────▶ │  scan-station    │
-│  (ScanSnap)  │                 │ daemon │                │  scan subcommand │
-└──────────────┘                 └────────┘                └────────┬─────────┘
-                                                                    │
-                                                        shell out to│sane-scan-pdf
-                                                                    ▼
-                                                            ┌──────────────┐
-                                                            │  /tmp/*.pdf  │
-                                                            └──────┬───────┘
-                                                                   │
-                                                      upload_all() │ (parallel)
-                                          ┌────────────────────────┼────────────────────┐
-                                          ▼                        ▼                    ▼
-                                   ┌────────────┐          ┌─────────────┐      ┌─────────────┐
-                                   │ Filesystem │          │   Papra     │      │     S3      │
-                                   │  /scans/   │          │   API       │      │   bucket    │
-                                   └────────────┘          └─────────────┘      └─────────────┘
-                                                                  ...and any other configured backends
+```mermaid
+flowchart TD
+    Scanner["USB Scanner (ScanSnap)"] -->|"button press"| Scanbd["scanbd daemon"]
+    Scanbd -->|"execle() trigger"| Trigger["/etc/scanbd/scripts/scan-station"]
+    Trigger -->|"sources /run/scan-station.env"| CLI["scan-station scan"]
+    CLI -->|"validates backends, runs sane-scan-pdf"| TempPDF["/tmp/scan-station/*.pdf"]
+    TempPDF -->|"Uploader::upload_all (JoinSet)"| FS["Filesystem (/scans/)"]
+    TempPDF -->|"Uploader::upload_all (JoinSet)"| Papra["Papra API"]
+    TempPDF -->|"Uploader::upload_all (JoinSet)"| Paperless["Paperless-NGX API"]
+    TempPDF -->|"Uploader::upload_all (JoinSet)"| S3["S3 / MinIO"]
+    TempPDF -->|"Uploader::upload_all (JoinSet)"| GDrive["Google Drive"]
 ```
 
 ## Container Startup
 
-```
-┌─────────────────┐     writes config      ┌────────┐     monitors      ┌──────────────┐
-│discover-scanner │ ──── to SANE ────────▶ │ scanbd │ ──── buttons ──▶ │  USB Scanner │
-│  (runs once)    │     /etc/sane.d/       │ daemon │                  └──────────────┘
-└─────────────────┘     /etc/scanbd/       │ (stays │
-                                           │  alive)│
-                                           └────────┘
+```mermaid
+flowchart LR
+    Start["/usr/local/bin/start-scanbd"] -->|"umask 077 export -p"| EnvFile["/run/scan-station.env"]
+    Start -->|"runs once"| Discover["discover-scanner"]
+    Discover -->|"writes <vendor>.conf"| Conf["/etc/sane.d/ & /etc/scanbd/"]
+    Start -->|"exec foreground"| Scanbd["scanbd -d1 -f"]
+    Scanbd -->|"polls buttons"| Scanner["USB Scanner"]
 ```
 
-1. `discover-scanner` runs once at container start
-   - Calls `lsusb` to find the scanner's USB VID:PID
-   - Writes device config to `/etc/sane.d/{vendor}.conf` and `/etc/scanbd/{vendor}.conf`
-2. `scanbd` starts as a foreground daemon
-   - Monitors the scanner for button presses
-   - On button press: executes `scan-station scan`
+1. `start-scanbd` persists container environment variables to `/run/scan-station.env` (`0600`) because upstream
+   `scanbd` invokes action scripts via `execle()` with a stripped environment (`PATH`, `PWD`, `USER`, `HOME`,
+   `SCANBD_DEVICE`, `SCANBD_ACTION`).
+2. `discover-scanner` runs once at container start:
+   - Resolves vendor via `--vendor` -> `SCAN_VENDOR` -> `[scan] vendor` in `/etc/scan-station/config.toml` -> `fujitsu`
+   - Calls `lsusb` to find the matching scanner's 4-digit hex `VID:PID`
+   - Writes `usb 0x<vid> 0x<pid>` to `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf`
+3. `scanbd` runs in the foreground (`-d1 -f`):
+   - Polls the scanner for button presses
+   - On button press, executes `/etc/scanbd/scripts/scan-station`, which sources `/run/scan-station.env` and `exec`s
+     `scan-station scan`
 
 ## Binaries
 
-The project produces two separate binaries from a Cargo workspace:
+The project produces two binaries from a Cargo workspace:
 
-### `discover-scanner` (~1MB)
+### `discover-scanner` (~500KB)
 
-Standalone, fully synchronous. No async runtime, no HTTP, no TLS.
+Standalone, synchronous binary. No async runtime, no HTTP, no TLS. Dependencies: `clap` only.
 
-Dependencies: `clap` only.
-
-```
-discover-scanner [--vendor NAME] [--sane-conf-dir PATH] [--scanbd-conf-dir PATH]
+```text
+discover-scanner [--vendor NAME] [--config PATH] [--sane-conf-dir PATH] [--scanbd-conf-dir PATH]
 ```
 
-### `scan-station` (~2-5MB depending on features)
+### `scan-station` (~1-4MB depending on features)
 
-Async (tokio). Feature-gated upload backends.
+Async (`tokio`) binary with compile-time feature-gated upload backends.
 
-```
+```text
 scan-station [--config PATH] [-v...] <COMMAND>
-  scan       Scan document, then upload to all backends
+  scan       Validate backends, scan document, upload to all backends
   upload     Upload an existing file to all configured backends
   validate   Test config and backend connectivity
 ```
 
+If any backend fails during `scan`, `scan-station` preserves the temporary PDF in `tmp_dir` and logs a retry command
+(`scan-station upload <path>`) instead of deleting the scanned document.
+
 ## Workspace Layout
 
-```
+```text
 scan-station/
   Cargo.toml                    # [workspace] root
   crates/
@@ -86,15 +82,15 @@ scan-station/
     scan-station/               # Main binary with feature-gated backends
       Cargo.toml                #   deps: core + optional per-backend
       src/
-        main.rs                 # CLI entry point
+        main.rs                 # CLI entry point + lifecycle
         cli.rs                  # clap subcommand definitions
         lib.rs                  # Library root
-        config.rs               # TOML config + ${ENV_VAR} substitution
+        config.rs               # TOML config + ${ENV_VAR} substitution + validation
         error.rs                # ScanStationError enum
         scan.rs                 # Shell out to sane-scan-pdf
         backends/
           mod.rs                # Backend trait + Uploader orchestrator + factory
-          filesystem.rs         # std::fs::copy
+          filesystem.rs         # Atomic temp copy + rename
           papra.rs              # HTTP POST multipart (feature: papra)
           paperless.rs          # HTTP POST multipart (feature: paperless)
           s3.rs                 # HTTP PUT + SigV4 (feature: s3)
@@ -115,9 +111,10 @@ pub trait Backend: Send + Sync {
 ```
 
 The `Uploader` orchestrator:
-- Instantiates backends from config via a factory function
+
+- Instantiates and validates backend configurations before starting a physical scan
 - Dispatches uploads to all backends in parallel via `tokio::task::JoinSet`
-- Isolates errors: one backend failure does not block others
+- Isolates errors so one backend failure does not block others
 - Supports per-backend retry with configurable attempts and delay
 
 ## Feature Flags
@@ -130,21 +127,24 @@ Backends are compile-time feature flags on the `scan-station` crate:
 | `papra` | Papra | `reqwest` |
 | `paperless` | Paperless-NGX | `reqwest` |
 | `s3` | S3 / MinIO | `reqwest`, `hmac`, `sha2`, `hex` |
-| `gdrive` | Google Drive | `reqwest`, `jsonwebtoken` |
-| `http-backends` | papra + paperless | |
-| `cloud-backends` | s3 + gdrive | |
+| `gdrive` | Google Drive | `reqwest`, `jsonwebtoken`, `serde_json` |
+| `http-backends` | `papra` + `paperless` | |
+| `cloud-backends` | `s3` + `gdrive` | |
 | `all-backends` | everything | |
 
-No SDKs. Every backend is an HTTP request. S3 uses hand-rolled SigV4
-signing (~100 lines). Google Drive uses JWT service account auth.
+No cloud SDKs are used. Every backend is a raw HTTP request with connect and request timeouts. S3 uses hand-rolled
+`SigV4` signing supporting both virtual-hosted AWS S3 and path-style custom endpoints (MinIO). Google Drive uses RS256
+JWT service-account token exchange with in-memory token caching.
 
 ## Configuration
 
-TOML file with three-layer resolution:
+Configuration resolves across four layers (later layers win):
 
-1. **TOML file** — default `/etc/scan-station/config.toml`
-2. **`${ENV_VAR}` substitution** — secrets injected from Docker environment
-3. **CLI flag overrides** — `--vendor`, `--dpi`, `--mode`
+1. **Built-in defaults** — Fujitsu, 300 DPI, Color, `/scans`
+2. **TOML file** (`/etc/scan-station/config.toml`) with `${ENV_VAR}` resolved on parsed `toml::Value::String` nodes
+3. **`SCAN_*` environment overrides** — `SCAN_VENDOR`, `SCAN_DPI`, `SCAN_MODE`, `SCAN_FILE_PREFIX`, `SCAN_DATE_FORMAT`,
+   `SCAN_PROGRAM`, `SCAN_TMP_DIR`, `SCAN_OUTPUT_DIR`
+4. **CLI flags** — `--vendor`, `--dpi`, `--mode`
 
 ```toml
 [scan]
@@ -164,12 +164,11 @@ api_key = "${PAPRA_API_KEY}"          # resolved from environment
 organization_id = "org-123"
 ```
 
-Backends use `[[backends]]` (TOML array of tables) so you can have
-multiple instances of the same type (e.g., two S3 buckets).
+Backends use `[[backends]]` (TOML array of tables) so multiple instances of the same backend type can run side by side.
 
 ## Docker Deployment
 
-Zero-config (filesystem only, just env vars):
+Zero-config (filesystem only, env vars):
 
 ```yaml
 services:
@@ -202,24 +201,13 @@ services:
 
 See the [example/](../example/) folder for a complete ready-to-copy setup.
 
-The Docker image works out of the box with no config file. Set `SCAN_*`
-env vars for simple use, or mount a TOML config for multi-backend setups.
-
 The image is a multi-stage build:
-- **Builder stage**: `rust:slim-bookworm` compiles both binaries
-- **Runtime stage**: `debian:bookworm-slim` with only scanning system deps
 
-System dependencies (runtime only): bc, ca-certificates, ghostscript,
-imagemagick, netpbm, poppler-utils, sane-utils, scanbd, tzdata, units,
-usbutils, util-linux. See the Dockerfile for per-package justification.
+- **Builder stage**: `rust:1.94.0-slim-bookworm` compiles both release binaries
+- **Runtime stage**: `debian:bookworm-slim` with only scanning runtime packages (`bc`, `ca-certificates`, `ghostscript`,
+  `imagemagick`, `netpbm`, `poppler-utils`, `sane-utils`, `scanadf`, `scanbd`, `time`, `tzdata`, `units`, `usbutils`,
+  `util-linux`)
 
 ## Adding a New Backend
 
 See [docs/adding-backends.md](adding-backends.md) for the full guide.
-
-Quick summary:
-1. Create `src/backends/new_backend.rs` with `#[cfg(feature = "new_backend")]`
-2. Add feature + optional dep to `Cargo.toml`
-3. Add variant to `BackendConfig` enum in `config.rs`
-4. Add match arm in factory function in `backends/mod.rs`
-5. Add tests, example config, documentation

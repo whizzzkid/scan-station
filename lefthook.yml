@@ -17,9 +17,12 @@ pre-commit:
     fmt:
       run: cargo fmt --all -- --check
       name: "Check formatting"
-    lint:
-      run: cargo clippy --workspace --features all-backends -- -D warnings
-      name: "Clippy lint"
+    lint-default:
+      run: cargo clippy --workspace --all-targets -- -D clippy::pedantic -D warnings
+      name: "Clippy lint (default features)"
+    lint-all:
+      run: cargo clippy --workspace --features all-backends --all-targets -- -D clippy::pedantic -D warnings
+      name: "Clippy lint (all backends)"
 
 pre-push:
   parallel: true

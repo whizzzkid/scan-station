@@ -41,13 +41,16 @@ path = "/scans"
 # ── Paperless-NGX ────────────────────────────────────────
 # Uncomment to upload to Paperless-NGX.
 # Set PAPERLESS_TOKEN in your .env file.
+# Note: correspondent, document_type, and tags take numeric primary key IDs.
 #
 # [[backends]]
 # type = "paperless"
 # api_url = "https://paperless.example.com"
 # token = "${PAPERLESS_TOKEN}"
 # title = "Scanned Document"
-# tags = ["scanned", "inbox"]
+# correspondent = 1
+# document_type = 2
+# tags = [1, 2]
 #
 #   [backends.retry]
 #   max_retries = 3
