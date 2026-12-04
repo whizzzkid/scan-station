@@ -67,8 +67,9 @@ scan-station [--config PATH] [-v...] <COMMAND>
   validate   Test config and backend connectivity
 ```
 
-If any backend fails during `scan`, `scan-station` preserves the temporary PDF in `tmp_dir` and logs a retry command
-(`scan-station upload <path>`) instead of deleting the scanned document.
+If a primary backend fails during `scan` and no `[[fallback_backends]]` entry accepts the file, `scan-station`
+preserves the temporary PDF in `tmp_dir` and logs a retry command (`scan-station upload <path>`) instead of deleting
+the scanned document.
 
 ## Workspace Layout
 
@@ -115,7 +116,8 @@ The `Uploader` orchestrator:
 - Instantiates and validates backend configurations before starting a physical scan
 - Dispatches uploads to all backends in parallel via `tokio::task::JoinSet`
 - Isolates errors so one backend failure does not block others
-- Supports per-backend retry with configurable attempts and delay
+- Supports per-backend retry with configurable attempts and delay (default: 2 retries, 2s apart)
+- Runs `[[fallback_backends]]` only when a primary backend still fails after its retries
 
 ## Feature Flags
 
