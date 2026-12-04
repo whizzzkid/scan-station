@@ -1,14 +1,24 @@
-# Stage 1: Build Rust binaries
+# Stage 1: Build Rust binaries. Keep dependency compilation in its own layer so
+# application source changes can reuse all compiled third-party crates.
 FROM rust:1.94.0-slim-bookworm AS builder
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+COPY crates/scan-station/Cargo.toml crates/scan-station/Cargo.toml
+COPY crates/discover-scanner/Cargo.toml crates/discover-scanner/Cargo.toml
+
+# Cargo needs target source files to resolve the workspace. Compile placeholder
+# targets first; the dependency artifacts remain cached when real sources change.
+RUN mkdir -p crates/scan-station/src crates/discover-scanner/src \
+ && printf 'fn main() {}\n' > crates/scan-station/src/main.rs \
+ && printf '\n' > crates/scan-station/src/lib.rs \
+ && printf 'fn main() {}\n' > crates/discover-scanner/src/main.rs \
+ && cargo build --locked --release -p scan-station --features all-backends -p discover-scanner
+
 COPY crates/ crates/
+RUN cargo build --locked --release -p scan-station --features all-backends -p discover-scanner
 
-RUN cargo build --release -p scan-station --features all-backends \
- && cargo build --release -p discover-scanner
-
-# Stage 2: Minimal runtime image
+# Stage 2: Runtime image
 FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.description="Headless scanner-button-to-PDF server for SBCs with Papra / Paperless-NGX / S3 / Google Drive / local folder uploads."
@@ -48,9 +58,11 @@ RUN apt-get update && \
       units \
       usbutils \
       util-linux && \
-    # Pinned to specific commit for reproducible builds
-    git clone https://github.com/rocketraman/sane-scan-pdf.git /app/sane-scan-pdf && \
-    cd /app/sane-scan-pdf && git checkout 019e95cb64bb31c60e6bf48c97b2f9f5728405ab && cd /app && \
+    # Fetch only the pinned commit instead of cloning the full repository history.
+    git init /app/sane-scan-pdf && \
+    git -C /app/sane-scan-pdf remote add origin https://github.com/rocketraman/sane-scan-pdf.git && \
+    git -C /app/sane-scan-pdf fetch --depth 1 origin 019e95cb64bb31c60e6bf48c97b2f9f5728405ab && \
+    git -C /app/sane-scan-pdf checkout --detach FETCH_HEAD && \
     # Extract just scanadf from 'sane' package (avoid pulling GTK/GIMP/Adwaita bloat)
     cd /tmp && apt-get download sane && \
     dpkg --fsys-tarfile sane_*.deb | tar -xf - -C / ./usr/bin/scanadf && \
@@ -97,7 +109,7 @@ COPY --chmod=0755 conf/scanbd-trigger /etc/scanbd/scripts/scan-station
 # Scan settings via env vars:
 #   SCAN_VENDOR       (default: fujitsu)
 #   SCAN_DPI          (default: 300)
-#   SCAN_MODE         (default: Color)
+#   SCAN_MODE          (default: Color)
 #   SCAN_FILE_PREFIX  (default: scan)
 #   SCAN_OUTPUT_DIR   (default: /scans)
 #
