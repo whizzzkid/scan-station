@@ -18,7 +18,8 @@ file_prefix = "scan"
 # All enabled backends receive the scanned PDF in parallel.
 # Remove or comment out a block to disable that backend.
 
-# Local filesystem (always recommended as a fallback)
+# Local filesystem (a good always-on local copy; see [[fallback_backends]] below
+# to use a directory only when another backend fails)
 [[backends]]
 type = "filesystem"
 path = "/scans"
