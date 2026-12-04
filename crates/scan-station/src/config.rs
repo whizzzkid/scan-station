@@ -1115,7 +1115,7 @@ jpeg_quality = 70
         unsafe { std::env::set_var("SCAN_DRIVER_OPTIONS", "") };
         let config = load_from_env();
         unsafe { std::env::remove_var("SCAN_DRIVER_OPTIONS") };
-        assert!(config.unwrap().scan.driver_options.is_empty());
+        assert_eq!(config.unwrap().scan.driver_options, Vec::<String>::new());
     }
 
     #[test]

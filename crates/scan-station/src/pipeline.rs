@@ -692,8 +692,8 @@ impl jpeg_encoder::ImageBuffer for &PnmRows {
         self.load(y);
         let row = self.row.borrow();
         if self.header().kind == PnmKind::Rgb {
-            for px in row.chunks_exact(3) {
-                let (luma, cb, cr) = jpeg_encoder::rgb_to_ycbcr(px[0], px[1], px[2]);
+            for &[r, g, b] in row.as_chunks::<3>().0 {
+                let (luma, cb, cr) = jpeg_encoder::rgb_to_ycbcr(r, g, b);
                 buffers[0].push(luma);
                 buffers[1].push(cb);
                 buffers[2].push(cr);
