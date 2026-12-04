@@ -41,6 +41,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Lossless page rotation/reordering; no rayon/chrono features (~0.5MB in release)
 lopdf = { version = "0.48", default-features = false }
+# Native engine: Lineart pages (already in the tree via lopdf; no new code)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Native engine: Color/Gray pages; pure Rust, zero dependencies
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 
 # Optional: pulled only when a backend feature enables them
 reqwest = { version = "0.12", default-features = false, features = [

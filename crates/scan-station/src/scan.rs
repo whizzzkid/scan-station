@@ -1,6 +1,7 @@
-use crate::config::{PageOrder, ScanConfig};
+use crate::config::{Engine, PageOrder, ScanConfig};
 use crate::error::{Result, ScanStationError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 use tokio::process::Command;
 
 /// Generate a timestamped filename for a scan without panicking on invalid `strftime` specifiers.
@@ -18,7 +19,7 @@ pub fn generate_filename(config: &ScanConfig) -> String {
     format!("{}-{ts}.pdf", config.file_prefix)
 }
 
-/// Run a scan using `sane-scan-pdf` and return the path to the produced PDF.
+/// Run a scan with the configured [`Engine`] and return the path to the PDF.
 ///
 /// The PDF is saved to `config.tmp_dir/{filename}`. It is the caller's
 /// responsibility to upload/move the file via configured backends.
@@ -27,13 +28,36 @@ pub fn generate_filename(config: &ScanConfig) -> String {
 ///
 /// Returns [`ScanStationError::Io`] if `tmp_dir` cannot be created,
 /// [`ScanStationError::Scan`] if spawning fails or no non-empty PDF is produced,
-/// or [`ScanStationError::Command`] if the scan program exits non-zero.
+/// or [`ScanStationError::Command`] if the scan program exits with a failure.
 pub async fn run(config: &ScanConfig) -> Result<PathBuf> {
     let filename = generate_filename(config);
 
     tokio::fs::create_dir_all(&config.tmp_dir).await?;
     let tmp_file = config.tmp_dir.join(&filename);
 
+    match config.engine {
+        Engine::SaneScanPdf => run_sane_scan_pdf(config, &tmp_file).await?,
+        Engine::Native => {
+            // Native output is already ordered and rotated; no reorient pass.
+            if let Err(e) = crate::pipeline::run(config, &tmp_file).await {
+                let _ = tokio::fs::remove_file(&tmp_file).await;
+                return Err(e);
+            }
+        }
+    }
+
+    let size_bytes = tokio::fs::metadata(&tmp_file).await.map_or(0, |m| m.len());
+    tracing::info!(
+        output = %tmp_file.display(),
+        size_bytes,
+        engine = ?config.engine,
+        "scan completed"
+    );
+    Ok(tmp_file)
+}
+
+/// Legacy engine: shell out to `sane-scan-pdf`, then reorient its PDF.
+async fn run_sane_scan_pdf(config: &ScanConfig, tmp_file: &Path) -> Result<()> {
     tracing::info!(
         program = %config.scan_program,
         vendor = %config.vendor,
@@ -64,39 +88,15 @@ pub async fn run(config: &ScanConfig) -> Result<PathBuf> {
             ScanStationError::Scan(format!("failed to execute {}: {e}", config.scan_program))
         })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stdout.trim().is_empty() {
-        tracing::debug!(stdout = %stdout.trim(), "scan program stdout");
-    }
-    if !stderr.trim().is_empty() {
-        tracing::debug!(stderr = %stderr.trim(), "scan program stderr");
-    }
-
+    log_program_output(&output);
     if !output.status.success() {
-        let detail = if stderr.trim().is_empty() {
-            stdout.into_owned()
-        } else {
-            stderr.into_owned()
-        };
-        return Err(ScanStationError::Command {
-            code: output.status.code(),
-            stderr: detail,
-        });
+        return Err(command_error(&output));
     }
 
-    match tokio::fs::metadata(&tmp_file).await {
-        Ok(meta) if meta.len() > 0 => {
-            tracing::info!(
-                output = %tmp_file.display(),
-                size_bytes = meta.len(),
-                "scan completed"
-            );
-            reorient(config, &tmp_file).await?;
-            Ok(tmp_file)
-        }
+    match tokio::fs::metadata(tmp_file).await {
+        Ok(meta) if meta.len() > 0 => reorient(config, tmp_file).await,
         Ok(_) => {
-            let _ = tokio::fs::remove_file(&tmp_file).await;
+            let _ = tokio::fs::remove_file(tmp_file).await;
             Err(ScanStationError::Scan(format!(
                 "scan produced an empty PDF at {} (feeder empty or all pages blank)",
                 tmp_file.display()
@@ -109,9 +109,35 @@ pub async fn run(config: &ScanConfig) -> Result<PathBuf> {
     }
 }
 
+/// Log a scan program's stdout and stderr at debug level.
+pub(crate) fn log_program_output(output: &Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        tracing::debug!(stdout = %stdout.trim(), "scan program stdout");
+    }
+    if !stderr.trim().is_empty() {
+        tracing::debug!(stderr = %stderr.trim(), "scan program stderr");
+    }
+}
+
+/// [`ScanStationError::Command`] carrying stderr, or stdout when stderr is empty.
+pub(crate) fn command_error(output: &Output) -> ScanStationError {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = if stderr.trim().is_empty() {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    } else {
+        stderr.into_owned()
+    };
+    ScanStationError::Command {
+        code: output.status.code(),
+        stderr: detail,
+    }
+}
+
 /// Apply the configured rotation and page order; on failure the PDF is
 /// removed so a half-processed scan is never uploaded.
-async fn reorient(config: &ScanConfig, pdf: &std::path::Path) -> Result<()> {
+async fn reorient(config: &ScanConfig, pdf: &Path) -> Result<()> {
     let path = pdf.to_path_buf();
     let rotate = config.rotate;
     let reverse = config.page_order == PageOrder::Reverse;
@@ -128,7 +154,6 @@ async fn reorient(config: &ScanConfig, pdf: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn has_pdf_extension(name: &str) -> bool {
         Path::new(name)
@@ -315,5 +340,79 @@ mod tests {
         let pdf = run(&config).await.unwrap();
 
         assert_eq!(std::fs::read(pdf).unwrap(), b"%PDF-1.4\nnot really\n");
+    }
+
+    /// Mock `scanimage` that writes one P5 page (ink when `ink`) per run and
+    /// exits 7 like a real ADF; the legacy `scan_program` is left unusable.
+    #[cfg(unix)]
+    fn native_config(dir: &Path, ink: bool) -> ScanConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = dir.join("page.pnm");
+        let mut page = b"P5 4 4 255\n".to_vec();
+        page.extend([if ink { 0 } else { 255 }; 16]);
+        std::fs::write(&fixture, page).unwrap();
+        let script = dir.join("scanimage");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --batch=*) p=\"${{a#--batch=}}\";; esac; done\ncp '{}' \"$(printf \"$p\" 1)\"\nexit 7\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ScanConfig {
+            engine: Engine::Native,
+            scanimage_program: script.to_string_lossy().into_owned(),
+            scan_program: "/definitely/not/sane-scan-pdf".into(),
+            tmp_dir: dir.join("out"),
+            ..ScanConfig::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_engine_skips_sane_scan_pdf_and_reorient() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = native_config(tmp.path(), true);
+
+        let pdf = run(&config).await.unwrap();
+
+        let doc = lopdf::Document::load(&pdf).unwrap();
+        let rotations: Vec<i64> = doc
+            .get_pages()
+            .into_values()
+            .map(|id| {
+                doc.get_dictionary(id)
+                    .unwrap()
+                    .get(b"Rotate")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        // Rotated once at assembly, not again by reorient (which would give 0).
+        assert_eq!(rotations, [180]);
+        let names: Vec<_> = std::fs::read_dir(&config.tmp_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [pdf.file_name().unwrap()], "only the PDF remains");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_engine_failure_leaves_no_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = native_config(tmp.path(), false);
+
+        let err = run(&config).await.unwrap_err();
+
+        assert!(
+            err.to_string().contains("all 1 scanned pages were blank"),
+            "got: {err}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&config.tmp_dir).unwrap().collect();
+        assert!(leftovers.is_empty(), "got: {leftovers:?}");
     }
 }

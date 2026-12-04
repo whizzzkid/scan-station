@@ -52,6 +52,58 @@ pub struct ScanConfig {
     /// that inverts pages also yields the last sheet's back side first.
     #[serde(default = "default_page_order")]
     pub page_order: PageOrder,
+
+    /// Which scan pipeline produces the PDF. Defaults to `sane-scan-pdf`.
+    #[serde(default)]
+    pub engine: Engine,
+
+    /// `scanimage` binary used by the native engine.
+    #[serde(default = "default_scanimage_program")]
+    pub scanimage_program: String,
+
+    /// SANE `--source` for the native engine; empty omits the flag.
+    #[serde(default = "default_source")]
+    pub source: String,
+
+    /// Extra arguments appended to the native engine's `scanimage` call.
+    /// Defaults to the Fujitsu crop/length-detection flags `sane-scan-pdf`
+    /// passes with `--crop`.
+    #[serde(default = "default_driver_options")]
+    pub driver_options: Vec<String>,
+
+    /// Native engine: drop a page when more than this percentage of its
+    /// pixels are pure white (0–100).
+    #[serde(default = "default_white_threshold")]
+    pub white_threshold: f64,
+
+    /// Native engine: JPEG quality (1–100) for Color and Gray pages.
+    #[serde(default = "default_jpeg_quality")]
+    pub jpeg_quality: u8,
+}
+
+/// Scan pipeline that turns scanner output into a PDF.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Engine {
+    /// The `sane-scan-pdf` shell script (`ImageMagick`, Ghostscript, netpbm, poppler).
+    #[default]
+    SaneScanPdf,
+    /// `scanimage --batch` plus in-process page processing and PDF assembly.
+    Native,
+}
+
+impl std::str::FromStr for Engine {
+    type Err = ScanStationError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sane-scan-pdf" => Ok(Self::SaneScanPdf),
+            "native" => Ok(Self::Native),
+            _ => Err(ScanStationError::Config(format!(
+                "invalid scan engine '{raw}': expected \"native\" or \"sane-scan-pdf\""
+            ))),
+        }
+    }
 }
 
 /// Order of pages in the final PDF relative to the order the scanner fed them.
@@ -90,6 +142,12 @@ impl Default for ScanConfig {
             tmp_dir: default_tmp_dir(),
             rotate: default_rotate(),
             page_order: default_page_order(),
+            engine: Engine::default(),
+            scanimage_program: default_scanimage_program(),
+            source: default_source(),
+            driver_options: default_driver_options(),
+            white_threshold: default_white_threshold(),
+            jpeg_quality: default_jpeg_quality(),
         }
     }
 }
@@ -120,6 +178,24 @@ fn default_rotate() -> u16 {
 }
 fn default_page_order() -> PageOrder {
     PageOrder::Reverse
+}
+fn default_scanimage_program() -> String {
+    "scanimage".into()
+}
+fn default_source() -> String {
+    "ADF Duplex".into()
+}
+fn default_driver_options() -> Vec<String> {
+    ["--swcrop=yes", "--ald=yes", "-x", "9999", "-y", "9999"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+fn default_white_threshold() -> f64 {
+    99.8
+}
+fn default_jpeg_quality() -> u8 {
+    85
 }
 
 /// Per-backend retry configuration.
@@ -404,7 +480,8 @@ fn has_path_separator(s: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`ScanStationError::Config`] if `dpi` is zero, `vendor` or `file_prefix`
+/// Returns [`ScanStationError::Config`] if `dpi` is zero, `rotate`,
+/// `white_threshold`, or `jpeg_quality` is out of range, `vendor` or `file_prefix`
 /// is empty or contains path separators, or `date_format` contains invalid
 /// `strftime` specifiers or path separators.
 pub fn validate(config: &AppConfig) -> Result<()> {
@@ -418,6 +495,18 @@ pub fn validate(config: &AppConfig) -> Result<()> {
             "invalid scan.rotate {}: expected one of {:?}",
             config.scan.rotate,
             crate::pdf::VALID_ROTATIONS
+        )));
+    }
+    if !(0.0..=100.0).contains(&config.scan.white_threshold) {
+        return Err(ScanStationError::Config(format!(
+            "invalid scan.white_threshold {}: expected a percentage from 0 to 100",
+            config.scan.white_threshold
+        )));
+    }
+    if !(1..=100).contains(&config.scan.jpeg_quality) {
+        return Err(ScanStationError::Config(format!(
+            "invalid scan.jpeg_quality {}: expected 1 to 100",
+            config.scan.jpeg_quality
         )));
     }
     if config.scan.vendor.trim().is_empty() || has_path_separator(&config.scan.vendor) {
@@ -553,6 +642,33 @@ fn apply_env_overrides(config: &mut AppConfig) -> Result<()> {
     }
     if let Ok(raw) = std::env::var("SCAN_PAGE_ORDER") {
         config.scan.page_order = raw.parse()?;
+    }
+    if let Ok(raw) = std::env::var("SCAN_ENGINE") {
+        config.scan.engine = raw.parse()?;
+    }
+    if let Ok(v) = std::env::var("SCAN_SCANIMAGE_PROGRAM") {
+        config.scan.scanimage_program = v;
+    }
+    if let Ok(v) = std::env::var("SCAN_SOURCE") {
+        config.scan.source = v;
+    }
+    if let Ok(raw) = std::env::var("SCAN_DRIVER_OPTIONS") {
+        // Whitespace-split: an argument containing spaces needs the TOML array.
+        config.scan.driver_options = raw.split_whitespace().map(String::from).collect();
+    }
+    if let Ok(raw) = std::env::var("SCAN_WHITE_THRESHOLD") {
+        config.scan.white_threshold = raw.trim().parse().map_err(|_| {
+            ScanStationError::Config(format!(
+                "invalid SCAN_WHITE_THRESHOLD '{raw}': expected a percentage from 0 to 100"
+            ))
+        })?;
+    }
+    if let Ok(raw) = std::env::var("SCAN_JPEG_QUALITY") {
+        config.scan.jpeg_quality = raw.trim().parse().map_err(|_| {
+            ScanStationError::Config(format!(
+                "invalid SCAN_JPEG_QUALITY '{raw}': expected 1 to 100"
+            ))
+        })?;
     }
     #[allow(irrefutable_let_patterns)]
     if let Ok(v) = std::env::var("SCAN_OUTPUT_DIR")
@@ -897,6 +1013,127 @@ page_order = "normal"
         let err = load_from_env().unwrap_err();
         unsafe { std::env::remove_var("SCAN_PAGE_ORDER") };
         assert!(err.to_string().contains("invalid page order"), "got: {err}");
+    }
+
+    #[test]
+    fn native_engine_settings_default_to_legacy_behavior() {
+        let scan = load_from_str("").unwrap().scan;
+        assert_eq!(scan.engine, Engine::SaneScanPdf);
+        assert_eq!(scan.scanimage_program, "scanimage");
+        assert_eq!(scan.source, "ADF Duplex");
+        assert_eq!(
+            scan.driver_options,
+            ["--swcrop=yes", "--ald=yes", "-x", "9999", "-y", "9999"]
+        );
+        assert!((scan.white_threshold - 99.8).abs() < f64::EPSILON);
+        assert_eq!(scan.jpeg_quality, 85);
+    }
+
+    #[test]
+    fn parses_native_engine_settings_from_toml() {
+        let toml = r#"
+[scan]
+engine = "native"
+source = "ADF Front"
+driver_options = ["--page-height", "355.6"]
+white_threshold = 99.5
+jpeg_quality = 70
+"#;
+        let scan = load_from_str(toml).unwrap().scan;
+        assert_eq!(scan.engine, Engine::Native);
+        assert_eq!(scan.source, "ADF Front");
+        assert_eq!(scan.driver_options, ["--page-height", "355.6"]);
+        assert!((scan.white_threshold - 99.5).abs() < f64::EPSILON);
+        assert_eq!(scan.jpeg_quality, 70);
+    }
+
+    #[test]
+    fn rejects_invalid_engine_in_toml() {
+        let err = load_from_str("[scan]\nengine = \"magic\"\n").unwrap_err();
+        assert!(err.to_string().contains("failed to parse"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_out_of_range_native_settings() {
+        for (toml, needle) in [
+            (
+                "[scan]\nwhite_threshold = 100.5\n",
+                "scan.white_threshold 100.5",
+            ),
+            (
+                "[scan]\nwhite_threshold = -1.0\n",
+                "scan.white_threshold -1",
+            ),
+            (
+                "[scan]\nwhite_threshold = nan\n",
+                "scan.white_threshold NaN",
+            ),
+            ("[scan]\njpeg_quality = 0\n", "scan.jpeg_quality 0"),
+            ("[scan]\njpeg_quality = 101\n", "scan.jpeg_quality 101"),
+        ] {
+            let err = load_from_str(toml).unwrap_err();
+            assert!(err.to_string().contains(needle), "{toml:?} got: {err}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn env_overrides_native_engine_settings() {
+        unsafe {
+            std::env::set_var("SCAN_ENGINE", " Native ");
+            std::env::set_var("SCAN_SCANIMAGE_PROGRAM", "/opt/scanimage");
+            std::env::set_var("SCAN_SOURCE", "Automatic Document Feeder");
+            std::env::set_var("SCAN_DRIVER_OPTIONS", "  --batch-count=2   -x 50 ");
+            std::env::set_var("SCAN_WHITE_THRESHOLD", "99.9");
+            std::env::set_var("SCAN_JPEG_QUALITY", "60");
+        }
+        let config = load_from_env();
+        unsafe {
+            for var in [
+                "SCAN_ENGINE",
+                "SCAN_SCANIMAGE_PROGRAM",
+                "SCAN_SOURCE",
+                "SCAN_DRIVER_OPTIONS",
+                "SCAN_WHITE_THRESHOLD",
+                "SCAN_JPEG_QUALITY",
+            ] {
+                std::env::remove_var(var);
+            }
+        }
+        let scan = config.unwrap().scan;
+        assert_eq!(scan.engine, Engine::Native);
+        assert_eq!(scan.scanimage_program, "/opt/scanimage");
+        assert_eq!(scan.source, "Automatic Document Feeder");
+        assert_eq!(scan.driver_options, ["--batch-count=2", "-x", "50"]);
+        assert!((scan.white_threshold - 99.9).abs() < f64::EPSILON);
+        assert_eq!(scan.jpeg_quality, 60);
+    }
+
+    #[test]
+    #[serial]
+    fn empty_driver_options_env_clears_defaults() {
+        unsafe { std::env::set_var("SCAN_DRIVER_OPTIONS", "") };
+        let config = load_from_env();
+        unsafe { std::env::remove_var("SCAN_DRIVER_OPTIONS") };
+        assert!(config.unwrap().scan.driver_options.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn invalid_native_engine_env_returns_error() {
+        for (var, value, needle) in [
+            ("SCAN_ENGINE", "magic", "invalid scan engine 'magic'"),
+            ("SCAN_WHITE_THRESHOLD", "lots", "SCAN_WHITE_THRESHOLD"),
+            ("SCAN_WHITE_THRESHOLD", "150", "scan.white_threshold 150"),
+            ("SCAN_JPEG_QUALITY", "high", "SCAN_JPEG_QUALITY"),
+            ("SCAN_JPEG_QUALITY", "300", "SCAN_JPEG_QUALITY"),
+            ("SCAN_JPEG_QUALITY", "0", "scan.jpeg_quality 0"),
+        ] {
+            unsafe { std::env::set_var(var, value) };
+            let err = load_from_env().unwrap_err();
+            unsafe { std::env::remove_var(var) };
+            assert!(err.to_string().contains(needle), "{var}={value} got: {err}");
+        }
     }
 
     #[test]
