@@ -16,7 +16,11 @@ RUN mkdir -p crates/scan-station/src crates/discover-scanner/src \
  && cargo build --locked --release -p scan-station --features all-backends -p discover-scanner
 
 COPY crates/ crates/
-RUN cargo build --locked --release -p scan-station --features all-backends -p discover-scanner
+# COPY keeps the checkout's mtimes, which are older than the placeholder build
+# above. Cargo fingerprints by mtime, so without this touch it treats the real
+# sources as unchanged and ships the empty placeholder binaries.
+RUN find crates -name '*.rs' -exec touch {} + \
+ && cargo build --locked --release -p scan-station --features all-backends -p discover-scanner
 
 # Stage 2: Runtime image
 FROM debian:bookworm-slim
@@ -109,7 +113,7 @@ COPY --chmod=0755 conf/scanbd-trigger /etc/scanbd/scripts/scan-station
 # Scan settings via env vars:
 #   SCAN_VENDOR       (default: fujitsu)
 #   SCAN_DPI          (default: 300)
-#   SCAN_MODE          (default: Color)
+#   SCAN_MODE         (default: Color)
 #   SCAN_FILE_PREFIX  (default: scan)
 #   SCAN_OUTPUT_DIR   (default: /scans)
 #
