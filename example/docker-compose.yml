@@ -38,6 +38,11 @@ services:
       - SCAN_FILE_PREFIX
       - SCAN_ROTATE
       - SCAN_PAGE_ORDER
+      - SCAN_ENGINE
+      - SCAN_SOURCE
+      - SCAN_DRIVER_OPTIONS
+      - SCAN_WHITE_THRESHOLD
+      - SCAN_JPEG_QUALITY
       - SCAN_OUTPUT_DIR
 
       # Backend secrets (forwarded only when set in .env / shell):

@@ -22,6 +22,22 @@ tmp_dir = "/tmp/scan-station"
 rotate = 180
 page_order = "reverse"
 
+# Scan engine: "sane-scan-pdf" (default) or "native" (preview: scanimage
+# --batch with blank detection, encoding, and PDF assembly in scan-station).
+engine = "sane-scan-pdf"
+
+# Native engine only:
+#   source          — SANE --source; "" omits the flag
+#   driver_options  — extra scanimage arguments; the default is the Fujitsu
+#                     software crop + auto length detection sane-scan-pdf uses.
+#                     Non-Fujitsu scanners usually need [] or their own options.
+#   white_threshold — drop pages with more than this % of pure-white pixels
+#   jpeg_quality    — 1–100, for Color and Gray pages (Lineart is lossless)
+source = "ADF Duplex"
+driver_options = ["--swcrop=yes", "--ald=yes", "-x", "9999", "-y", "9999"]
+white_threshold = 99.8
+jpeg_quality = 85
+
 # --- BACKENDS ---
 # Each [[backends]] entry is an active upload target.
 # Remove or comment out a section to disable that backend.
