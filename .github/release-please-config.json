@@ -1,12 +1,22 @@
 {
   "packages": {
     ".": {
-      "release-type": "rust",
+      "release-type": "simple",
+      "package-name": "scan-station",
+      "include-component-in-tag": false,
       "bump-minor-pre-major": false,
       "bump-patch-for-minor-pre-major": false,
       "extra-files": [
-        "crates/discover-scanner/Cargo.toml",
-        "crates/scan-station/Cargo.toml"
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value==='scan-station' || @.name.value==='discover-scanner')].version"
+        }
       ]
     }
   }
