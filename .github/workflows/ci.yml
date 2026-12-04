@@ -92,11 +92,11 @@ jobs:
           # also exits 0 on --help, so exit status alone proves nothing.
           echo "=== scan-station --help ==="
           docker run --rm scan-station:test scan-station --help | tee /tmp/scan-station-help
-          grep -q '^Usage: scan-station' /tmp/scan-station-help
+          grep -q '^Headless scanning server' /tmp/scan-station-help
 
           echo "=== discover-scanner --help ==="
           docker run --rm scan-station:test discover-scanner --help | tee /tmp/discover-scanner-help
-          grep -q '^Usage: discover-scanner' /tmp/discover-scanner-help
+          grep -q '^Detect USB scanner' /tmp/discover-scanner-help
 
           echo "=== scan-station validate (no config, defaults) ==="
           docker run --rm scan-station:test scan-station validate

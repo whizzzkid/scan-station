@@ -78,10 +78,12 @@ RUN apt-get update && \
     #   perl (~48MB): pulled by libsnmp40 -> libsane1, never executed
     #   libsnmp (~6MB): SNMP not used for local USB scanning
     #   poppler-data (~13MB): CJK CMap files not needed for scanned PDFs
-    dpkg --force-depends --purge \
+    # Braces scope `|| true` to this purge alone; unscoped, it would also
+    #   swallow a failure anywhere earlier in this && chain.
+    { dpkg --force-depends --purge \
       perl perl-modules-5.36 libperl5.36 \
       libsnmp40 libsnmp-base \
-      poppler-data 2>/dev/null || true && \
+      poppler-data 2>/dev/null || true; } && \
     # Clean up apt, docs, man pages, locale data, .git, caches
     apt-get clean && \
     rm -rf \
@@ -95,7 +97,10 @@ RUN apt-get update && \
       /app/sane-scan-pdf/.git \
       /tmp/* \
       /var/tmp/* \
-      /var/log/*
+      /var/log/* && \
+    test -x /app/sane-scan-pdf/scan && \
+    test -x /app/sane-scan-pdf/scan_perpage && \
+    test -x /usr/bin/scanadf
 
 # Copy compiled binaries from builder
 COPY --from=builder /build/target/release/scan-station /usr/local/bin/scan-station
