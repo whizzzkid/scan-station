@@ -150,6 +150,53 @@ jobs:
               test "$(grep -ac "/Rotate 180" /scans/invoice-*.pdf)" -ge 2
             '
 
+          echo "=== Verify native engine against SANE's test backend ==="
+          # The test backend's "Automatic Document Feeder" yields 10 pages, then
+          # reports an empty feeder, like a real ADF; no --batch-count needed.
+          # PDFs are checked with the runner's poppler, not the image's: the
+          # image drops poppler once the native engine becomes the default.
+          command -v pdfinfo >/dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends poppler-utils
+          }
+          native_scan() {
+            out="$1"; shift
+            mkdir -p "$out"
+            docker run --rm -v "$out:/scans" \
+              -e SCAN_ENGINE=native -e SCAN_VENDOR=test \
+              -e SCAN_SOURCE="Automatic Document Feeder" -e SCAN_DPI=75 \
+              "$@" scan-station:test scan-station scan
+          }
+          for mode in Color Gray Lineart; do
+            out="$RUNNER_TEMP/native-$mode"
+            case "$mode" in
+              # The test backend has no Lineart mode; 1-bit Gray emits P4 like one.
+              Lineart) args=(-e SCAN_MODE=Gray -e "SCAN_DRIVER_OPTIONS=--depth=1 --test-picture=Grid") ;;
+              *) args=(-e "SCAN_MODE=$mode" -e SCAN_DRIVER_OPTIONS=--test-picture=Grid) ;;
+            esac
+            native_scan "$out" "${args[@]}"
+            pdf=$(ls "$out"/scan-*.pdf)
+            pdfinfo "$pdf" | tee "$out/info"
+            grep -Eq '^Pages: +10$' "$out/info"
+            pdfimages -list "$pdf" | tee "$out/images"
+            case "$mode" in
+              Color) grep -Eq ' rgb +3 +8 +jpeg ' "$out/images" ;;
+              Gray) grep -Eq ' gray +1 +8 +jpeg ' "$out/images" ;;
+              Lineart) grep -Eq ' gray +1 +1 +image ' "$out/images" ;;
+            esac
+            test "$(grep -Ec '^ +[0-9]+ +[0-9]+ +image ' "$out/images")" -eq 10
+          done
+
+          echo "=== Negative control: every page blank must fail with no upload ==="
+          # Threshold 0 marks any page with a white pixel blank (Grid has many).
+          out="$RUNNER_TEMP/native-blank"
+          if native_scan "$out" -e SCAN_DRIVER_OPTIONS=--test-picture=Grid \
+               -e SCAN_WHITE_THRESHOLD=0 > "$out.log" 2>&1; then
+            echo "expected an all-blank scan to fail"; exit 1
+          fi
+          grep -q 'all 10 scanned pages were blank' "$out.log"
+          test -z "$(ls -A "$out")"
+
           echo "=== Check binary sizes ==="
           docker run --rm scan-station:test sh -c 'ls -lh /usr/local/bin/scan-station /usr/local/bin/discover-scanner'
 

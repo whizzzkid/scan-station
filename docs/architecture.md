@@ -13,7 +13,9 @@ flowchart TD
     Scanner["USB Scanner (ScanSnap)"] -->|"button press"| Scanbd["scanbd daemon"]
     Scanbd -->|"execle() trigger"| Trigger["/etc/scanbd/scripts/scan-station"]
     Trigger -->|"sources /run/scan-station.env"| CLI["scan-station scan"]
-    CLI -->|"validates backends, runs sane-scan-pdf"| TempPDF["/tmp/scan-station/*.pdf"]
+    CLI -->|"validates backends, runs scan engine"| Engine{"scan.engine"}
+    Engine -->|"sane-scan-pdf (default):<br/>script, then lopdf reorient"| TempPDF["/tmp/scan-station/*.pdf"]
+    Engine -->|"native: scanimage --batch,<br/>blank check, JPEG/Flate, lopdf"| TempPDF
     TempPDF -->|"Uploader::upload_all (JoinSet)"| FS["Filesystem (/scans/)"]
     TempPDF -->|"Uploader::upload_all (JoinSet)"| Papra["Papra API"]
     TempPDF -->|"Uploader::upload_all (JoinSet)"| Paperless["Paperless-NGX API"]
@@ -88,8 +90,9 @@ scan-station/
         lib.rs                  # Library root
         config.rs               # TOML config + ${ENV_VAR} substitution + validation
         error.rs                # ScanStationError enum
-        scan.rs                 # Shell out to sane-scan-pdf
-        pdf.rs                  # Lossless rotate / page-order fix-up (lopdf)
+        scan.rs                 # Engine dispatch; legacy engine shells out to sane-scan-pdf
+        pdf.rs                  # Lossless rotate / page-order fix-up for the legacy engine (lopdf)
+        pipeline.rs             # Native engine: scanimage --batch, PNM parse, blank check, PDF build
         backends/
           mod.rs                # Backend trait + Uploader orchestrator + factory
           filesystem.rs         # Atomic temp copy + rename
@@ -146,7 +149,9 @@ Configuration resolves across four layers (later layers win):
 1. **Built-in defaults** — Fujitsu, 300 DPI, Color, `/scans`
 2. **TOML file** (`/etc/scan-station/config.toml`) with `${ENV_VAR}` resolved on parsed `toml::Value::String` nodes
 3. **`SCAN_*` environment overrides** — `SCAN_VENDOR`, `SCAN_DPI`, `SCAN_MODE`, `SCAN_FILE_PREFIX`, `SCAN_DATE_FORMAT`,
-   `SCAN_PROGRAM`, `SCAN_TMP_DIR`, `SCAN_ROTATE`, `SCAN_PAGE_ORDER`, `SCAN_OUTPUT_DIR`
+   `SCAN_PROGRAM`, `SCAN_TMP_DIR`, `SCAN_ROTATE`, `SCAN_PAGE_ORDER`, `SCAN_OUTPUT_DIR`, and for the native engine
+   `SCAN_ENGINE`, `SCAN_SOURCE`, `SCAN_DRIVER_OPTIONS`, `SCAN_WHITE_THRESHOLD`, `SCAN_JPEG_QUALITY`,
+   `SCAN_SCANIMAGE_PROGRAM`
 4. **CLI flags** — `--vendor`, `--dpi`, `--mode`
 
 ```toml
@@ -168,6 +173,19 @@ organization_id = "org-123"
 ```
 
 Backends use `[[backends]]` (TOML array of tables) so multiple instances of the same backend type can run side by side.
+
+## Scan Engines
+
+`[scan] engine` picks how the PDF is produced. Both write to the same temp path, so upload and fallback logic is shared.
+
+| Engine | Pipeline | Orientation |
+|---|---|---|
+| `sane-scan-pdf` (default) | `scanadf` → ImageMagick blank check → `pnmtops` → `ps2pdf` → `pdfunite` | `pdf::reorient` rewrites the PDF |
+| `native` (preview) | `scanimage --batch` → `pipeline.rs` (PNM parse, blank check, JPEG/Flate, `lopdf`) | applied at assembly |
+
+The native engine streams each page twice from disk (blank check, then encode) and never holds a decoded page in
+memory. `scanimage` exit status 7 (`SANE_STATUS_NO_DOCS`) ends the batch; with no pages written it means the feeder
+was empty. See [native-pdf-pipeline.md](native-pdf-pipeline.md) for the design and rollout phases.
 
 ## Docker Deployment
 

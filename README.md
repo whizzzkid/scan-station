@@ -9,7 +9,8 @@ PDF delivered to all of your document management systems in parallel.
 
 1. Press the scan button on the scanner
 2. `scanbd` detects the button press and invokes `/etc/scanbd/scripts/scan-station` (`scan-station scan`)
-3. The document is scanned to PDF via [sane-scan-pdf](https://github.com/rocketraman/sane-scan-pdf)
+3. The document is scanned to PDF via [sane-scan-pdf](https://github.com/rocketraman/sane-scan-pdf) (default), or by
+   the opt-in [native engine](#native-scan-engine-preview) (`scanimage --batch` + PDF assembly in Rust)
 4. The PDF is uploaded to all configured backends in parallel (filesystem, Papra, Paperless-NGX, S3, Google Drive)
 
 ## Quick Start (Docker)
@@ -81,6 +82,12 @@ environment:
 | `SCAN_TMP_DIR` | `/tmp/scan-station` | Temp directory |
 | `SCAN_ROTATE` | `180` | Clockwise page rotation: `0`, `90`, `180`, or `270` (`[scan] rotate`) |
 | `SCAN_PAGE_ORDER` | `reverse` | `normal` (feed order) or `reverse` (`[scan] page_order`) |
+| `SCAN_ENGINE` | `sane-scan-pdf` | `sane-scan-pdf` or `native` ([preview](#native-scan-engine-preview)) |
+| `SCAN_SOURCE` | `ADF Duplex` | Native engine: SANE `--source`; empty omits it |
+| `SCAN_DRIVER_OPTIONS` | Fujitsu crop flags | Native engine: extra `scanimage` args, whitespace-separated; empty for none |
+| `SCAN_WHITE_THRESHOLD` | `99.8` | Native engine: drop pages with more than this % of pure-white pixels |
+| `SCAN_JPEG_QUALITY` | `85` | Native engine: JPEG quality `1`–`100` for Color and Gray pages |
+| `SCAN_SCANIMAGE_PROGRAM` | `scanimage` | Native engine: path to `scanimage` |
 
 ### TOML Config File (for multi-backend setups)
 
@@ -106,6 +113,29 @@ path = "/scans"
 ```
 
 Explicit `SCAN_*` environment variables still override `[scan]` values from the TOML file when set.
+
+### Native Scan Engine (preview)
+
+`engine = "native"` (or `SCAN_ENGINE=native`) replaces `sane-scan-pdf` with `scanimage --batch` plus in-process page
+processing. It is opt-in while it is validated on real hardware; the default remains `sane-scan-pdf`. Design and rollout:
+[docs/native-pdf-pipeline.md](docs/native-pdf-pipeline.md).
+
+- Blank pages: a page is dropped when more than `white_threshold`% of its pixels are pure white (same rule as
+  `sane-scan-pdf --skip-empty-pages`). A scan where every page is blank fails, like an empty feeder.
+- Encoding: Color and Gray pages are JPEG (`jpeg_quality`); Lineart pages are lossless 1-bit Flate.
+- Orientation: `rotate` and `page_order` are applied while the PDF is built; there is no second rewrite.
+- Not supported: OCR and `unpaper`, which were never enabled in `sane-scan-pdf` here either.
+
+```toml
+[scan]
+engine = "native"
+source = "ADF Duplex"     # SANE --source; "" omits it
+# Appended to scanimage. Default: Fujitsu software crop + auto length detection.
+# Non-Fujitsu scanners usually need [] or their own options (see `scanimage -d <device> -A`).
+driver_options = ["--swcrop=yes", "--ald=yes", "-x", "9999", "-y", "9999"]
+white_threshold = 99.8
+jpeg_quality = 85
+```
 
 ## Backends
 

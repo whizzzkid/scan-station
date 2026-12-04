@@ -1,6 +1,7 @@
 # Native PDF Pipeline (Design)
 
-> **Status:** proposal, not implemented. Not part of the Rust-rewrite stack; implement after it merges.
+> **Status:** Phase 1 implemented as the opt-in `engine = "native"` (`SCAN_ENGINE=native`); the default is still
+> `sane-scan-pdf`. Next: Phase 2 device validation on the ScanSnap S1500.
 
 ## 🎯 Goal
 
@@ -98,7 +99,7 @@ Everything in step 2–3 is a pixel loop and a PDF writer: a good fit for Rust.
 
 ### Rollout
 
-1. **Phase 1:** add `scan.engine = "native" | "sane-scan-pdf"` (default `sane-scan-pdf`). Native path with unit tests
+1. ✅ **Phase 1:** add `scan.engine = "native" | "sane-scan-pdf"` (default `sane-scan-pdf`). Native path with unit tests
    on synthetic PNMs (blank, near-blank, color, lineart), plus a CI smoke test using `scanimage`'s `test` backend
    (`-d test`) to exercise real `scanimage --batch` output in the image.
 2. **Phase 2:** device validation on the ScanSnap S1500: duplex stack, blank back sides, crop, all three modes.
@@ -114,6 +115,17 @@ Remaining runtime: Debian slim base, `sane-utils` + `libsane1`, `scanbd`, `udev`
 `tzdata`, `util-linux`, plus a ~4.5MB `scan-station`. Rough estimate: **~40–45MB compressed / ~150MB on disk** on
 Debian. Under 50MB *on disk* needs phase 4.
 
+## 🧪 Phase 1 notes
+
+- **Binary size:** `scan-station --features all-backends` release grew by ~65KB (3,019,792 → 3,086,752 bytes,
+  macOS arm64) for `jpeg-encoder`; `flate2` was already linked through `lopdf`.
+- **Memory:** blank detection and encoding each stream the page file row by row; `jpeg-encoder` pulls rows on
+  demand (one 8- or 16-row MCU band buffered), so peak memory is about one band plus the compressed output.
+- **CI:** SANE's `test` backend with `--source "Automatic Document Feeder"` emits 10 pages and then reports an empty
+  feeder (`scanimage` exits 0), so the smoke test needs no `--batch-count`. Its `test` device has no Lineart mode;
+  `--mode Gray --depth=1` produces the same P4 output.
+- **Input formats:** P4, P5, and P6 with any maxval up to 65535 (16-bit samples are scaled to 8-bit for JPEG).
+
 ## ⚠️ Risks
 
 - **Memory on SBCs:** a 600 DPI color letter page is ~5100×6600×3 ≈ 100MB raw. Encode streaming (row by row) and
@@ -125,7 +137,8 @@ Debian. Under 50MB *on disk* needs phase 4.
 - **Feature loss:** OCR (`--ocr`) and `unpaper` are not used today and are out of scope; document that they would need
   the legacy engine.
 
-## ❓ Open questions
+## ✅ Decisions
 
-- Keep the legacy `sane-scan-pdf` engine indefinitely (larger "full" image variant) or remove it in phase 3?
-- JPEG quality default: 85, or match `ps2pdf`'s output size for typical documents?
+- **Legacy engine:** remove `sane-scan-pdf` in Phase 3, together with ImageMagick, Ghostscript, netpbm, and poppler.
+  There is no "full" image variant. OCR and `unpaper` stay unsupported.
+- **JPEG quality:** default 85, configurable via `[scan] jpeg_quality` / `SCAN_JPEG_QUALITY`.
