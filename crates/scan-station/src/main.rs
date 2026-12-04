@@ -3,8 +3,9 @@ mod cli;
 use clap::Parser;
 use cli::{Cli, Command};
 use scan_station::backends::{self, Uploader};
-use scan_station::config;
+use scan_station::config::{self, AppConfig};
 use scan_station::error::ScanStationError;
+use std::path::Path;
 use std::process::ExitCode;
 
 fn setup_tracing(verbosity: u8) {
@@ -34,6 +35,115 @@ fn ensure_backends_configured(backends: &[config::BackendConfig]) -> Result<(), 
     Ok(())
 }
 
+async fn run_scan(
+    app_config: &mut AppConfig,
+    vendor: Option<String>,
+    dpi: Option<u32>,
+    mode: Option<String>,
+    no_upload: bool,
+) -> Result<(), ScanStationError> {
+    if let Some(v) = vendor {
+        app_config.scan.vendor = v;
+    }
+    if let Some(d) = dpi {
+        app_config.scan.dpi = d;
+    }
+    if let Some(m) = mode {
+        app_config.scan.mode = m;
+    }
+    config::validate(app_config)?;
+
+    // Validate and construct upload backends before starting the physical scan
+    let uploader = if no_upload {
+        None
+    } else {
+        ensure_backends_configured(&app_config.backends)?;
+        Some(Uploader::from_config(&app_config.backends)?)
+    };
+
+    let pdf_path = scan_station::scan::run(&app_config.scan).await?;
+    let file_size = tokio::fs::metadata(&pdf_path).await.map_or(0, |m| m.len());
+    tracing::info!(
+        path = %pdf_path.display(),
+        size_bytes = file_size,
+        "scan produced"
+    );
+
+    let Some(uploader) = uploader else {
+        tracing::info!("--no-upload: skipping backend uploads");
+        return Ok(());
+    };
+
+    tracing::info!(
+        backends = uploader.backends().len(),
+        names = %uploader.backends().iter().map(|b| b.name()).collect::<Vec<_>>().join(", "),
+        "uploading to backends"
+    );
+    let retries = backends::extract_retry_configs(&app_config.backends);
+    let results = uploader.upload_all(&pdf_path, &retries).await;
+
+    match check_results(&results) {
+        Ok(()) => {
+            if let Err(e) = tokio::fs::remove_file(&pdf_path).await {
+                tracing::warn!(
+                    path = %pdf_path.display(),
+                    "failed to remove temp file: {e}"
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %pdf_path.display(),
+                "preserving scanned PDF after upload failure; retry with `scan-station upload {}`",
+                pdf_path.display()
+            );
+            Err(err)
+        }
+    }
+}
+
+async fn run_upload(app_config: &AppConfig, file: &Path) -> Result<(), ScanStationError> {
+    if !file.exists() {
+        return Err(ScanStationError::FileNotFound(file.to_path_buf()));
+    }
+    ensure_backends_configured(&app_config.backends)?;
+
+    tracing::info!(path = %file.display(), "uploading existing file");
+    let uploader = Uploader::from_config(&app_config.backends)?;
+    tracing::info!(
+        backends = uploader.backends().len(),
+        names = %uploader.backends().iter().map(|b| b.name()).collect::<Vec<_>>().join(", "),
+        "uploading to backends"
+    );
+    let retries = backends::extract_retry_configs(&app_config.backends);
+    let results = uploader.upload_all(file, &retries).await;
+    check_results(&results)
+}
+
+async fn run_validate(app_config: &AppConfig) -> Result<(), ScanStationError> {
+    ensure_backends_configured(&app_config.backends)?;
+    let uploader = Uploader::from_config(&app_config.backends)?;
+    let mut all_ok = true;
+
+    for backend in uploader.backends() {
+        match backend.validate().await {
+            Ok(()) => tracing::info!(backend = backend.name(), "ok"),
+            Err(e) => {
+                tracing::error!(backend = backend.name(), "failed: {e}");
+                all_ok = false;
+            }
+        }
+    }
+
+    if !all_ok {
+        return Err(ScanStationError::Config(
+            "one or more backends failed validation".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), ScanStationError> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -49,110 +159,9 @@ async fn run(cli: Cli) -> Result<(), ScanStationError> {
             dpi,
             mode,
             no_upload,
-        } => {
-            // Apply CLI overrides and re-validate before touching hardware
-            if let Some(v) = vendor {
-                app_config.scan.vendor = v;
-            }
-            if let Some(d) = dpi {
-                app_config.scan.dpi = d;
-            }
-            if let Some(m) = mode {
-                app_config.scan.mode = m;
-            }
-            config::validate(&app_config)?;
-
-            // Validate and construct upload backends before starting the physical scan
-            let uploader = if no_upload {
-                None
-            } else {
-                ensure_backends_configured(&app_config.backends)?;
-                Some(Uploader::from_config(&app_config.backends)?)
-            };
-
-            let pdf_path = scan_station::scan::run(&app_config.scan).await?;
-            let file_size = tokio::fs::metadata(&pdf_path).await.map_or(0, |m| m.len());
-            tracing::info!(
-                path = %pdf_path.display(),
-                size_bytes = file_size,
-                "scan produced"
-            );
-
-            let Some(uploader) = uploader else {
-                tracing::info!("--no-upload: skipping backend uploads");
-                return Ok(());
-            };
-
-            tracing::info!(
-                backends = uploader.backends().len(),
-                names = %uploader.backends().iter().map(|b| b.name()).collect::<Vec<_>>().join(", "),
-                "uploading to backends"
-            );
-            let retries = backends::extract_retry_configs(&app_config.backends);
-            let results = uploader.upload_all(&pdf_path, &retries).await;
-
-            match check_results(&results) {
-                Ok(()) => {
-                    if let Err(e) = tokio::fs::remove_file(&pdf_path).await {
-                        tracing::warn!(
-                            path = %pdf_path.display(),
-                            "failed to remove temp file: {e}"
-                        );
-                    }
-                    Ok(())
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        path = %pdf_path.display(),
-                        "preserving scanned PDF after upload failure; retry with `scan-station upload {}`",
-                        pdf_path.display()
-                    );
-                    Err(err)
-                }
-            }
-        }
-
-        Command::Upload { file } => {
-            if !file.exists() {
-                return Err(ScanStationError::FileNotFound(file));
-            }
-            ensure_backends_configured(&app_config.backends)?;
-
-            tracing::info!(path = %file.display(), "uploading existing file");
-            let uploader = Uploader::from_config(&app_config.backends)?;
-            tracing::info!(
-                backends = uploader.backends().len(),
-                names = %uploader.backends().iter().map(|b| b.name()).collect::<Vec<_>>().join(", "),
-                "uploading to backends"
-            );
-            let retries = backends::extract_retry_configs(&app_config.backends);
-            let results = uploader.upload_all(&file, &retries).await;
-            check_results(&results)?;
-            Ok(())
-        }
-
-        Command::Validate => {
-            ensure_backends_configured(&app_config.backends)?;
-            let uploader = Uploader::from_config(&app_config.backends)?;
-            let mut all_ok = true;
-
-            for backend in uploader.backends() {
-                match backend.validate().await {
-                    Ok(()) => tracing::info!(backend = backend.name(), "ok"),
-                    Err(e) => {
-                        tracing::error!(backend = backend.name(), "failed: {e}");
-                        all_ok = false;
-                    }
-                }
-            }
-
-            if !all_ok {
-                return Err(ScanStationError::Config(
-                    "one or more backends failed validation".into(),
-                ));
-            }
-            Ok(())
-        }
+        } => run_scan(&mut app_config, vendor, dpi, mode, no_upload).await,
+        Command::Upload { file } => run_upload(&app_config, &file).await,
+        Command::Validate => run_validate(&app_config).await,
     }
 }
 
@@ -203,5 +212,75 @@ async fn main() -> ExitCode {
             tracing::error!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scan_station::config::{BackendConfig, FilesystemConfig, RetryConfig, ScanConfig};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn scan_rejects_empty_backends_before_touching_scanner() {
+        let mut cfg = AppConfig {
+            scan: ScanConfig {
+                scan_program: "/definitely/does/not/exist/scan".into(),
+                ..ScanConfig::default()
+            },
+            backends: vec![],
+        };
+
+        let err = run_scan(&mut cfg, None, None, None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no upload backends configured"),
+            "got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_preserves_temp_pdf_when_upload_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("mock-scan.sh");
+        tokio::fs::write(
+            &script,
+            "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\nprintf '%%PDF-1.4\\n' > \"$out\"\n",
+        )
+        .await
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tmp_scans = tmp.path().join("tmp-scans");
+        let mut cfg = AppConfig {
+            scan: ScanConfig {
+                scan_program: script.to_string_lossy().into_owned(),
+                tmp_dir: tmp_scans.clone(),
+                ..ScanConfig::default()
+            },
+            backends: vec![BackendConfig::Filesystem(FilesystemConfig {
+                path: PathBuf::from("/nonexistent/scan-station-fail-dir"),
+                retry: RetryConfig::default(),
+            })],
+        };
+
+        let err = run_scan(&mut cfg, None, None, None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("backends failed"), "got: {err}");
+
+        let preserved: Vec<_> = std::fs::read_dir(&tmp_scans)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            preserved.len(),
+            1,
+            "scanned PDF must be preserved on upload failure"
+        );
     }
 }

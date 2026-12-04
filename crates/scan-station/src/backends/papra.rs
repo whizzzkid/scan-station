@@ -1,3 +1,4 @@
+use crate::backends::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT};
 use crate::config::PapraConfig;
 use crate::error::{Result, ScanStationError};
 use async_trait::async_trait;
@@ -12,11 +13,48 @@ pub struct PapraBackend {
     ocr_language: Option<String>,
 }
 
+impl std::fmt::Debug for PapraBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PapraBackend")
+            .field("api_url", &self.api_url)
+            .field("api_key", &"[REDACTED]")
+            .field("organization_id", &self.organization_id)
+            .field("ocr_language", &self.ocr_language)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PapraBackend {
+    /// Construct a [`PapraBackend`] from configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanStationError::Config`] if required fields are empty or
+    /// building the HTTP client fails.
     pub fn new(config: &PapraConfig) -> Result<Self> {
-        let client = Client::builder().build().map_err(|e| {
-            ScanStationError::Config(format!("papra: failed to build HTTP client: {e}"))
-        })?;
+        if config.api_url.trim().is_empty() {
+            return Err(ScanStationError::Config(
+                "papra: api_url must not be empty".into(),
+            ));
+        }
+        if config.api_key.trim().is_empty() {
+            return Err(ScanStationError::Config(
+                "papra: api_key must not be empty".into(),
+            ));
+        }
+        if config.organization_id.trim().is_empty() {
+            return Err(ScanStationError::Config(
+                "papra: organization_id must not be empty".into(),
+            ));
+        }
+
+        let client = Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| {
+                ScanStationError::Config(format!("papra: failed to build HTTP client: {e}"))
+            })?;
 
         Ok(Self {
             client,
@@ -37,7 +75,7 @@ impl PapraBackend {
 
 #[async_trait]
 impl super::Backend for PapraBackend {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "papra"
     }
 
@@ -91,12 +129,12 @@ impl super::Backend for PapraBackend {
     }
 
     async fn validate(&self) -> Result<()> {
-        let url = self.endpoint();
+        let url = format!("{}?pageSize=1", self.endpoint());
         tracing::debug!(url = %url, "validating papra connectivity");
 
         let resp = self
             .client
-            .head(&url)
+            .get(&url)
             .bearer_auth(&self.api_key)
             .send()
             .await
@@ -118,7 +156,7 @@ mod tests {
     use super::*;
     use crate::backends::Backend;
     use crate::config::RetryConfig;
-    use wiremock::matchers::{header, method, path_regex};
+    use wiremock::matchers::{header, method, path_regex, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn test_config(url: &str) -> PapraConfig {
@@ -187,10 +225,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_detects_auth_failure() {
+    async fn validate_uses_get_and_detects_auth_failure() {
         let server = MockServer::start().await;
 
-        Mock::given(method("HEAD"))
+        Mock::given(method("GET"))
+            .and(path_regex("/api/organizations/org-456/documents"))
+            .and(query_param("pageSize", "1"))
             .respond_with(ResponseTemplate::new(401))
             .mount(&server)
             .await;

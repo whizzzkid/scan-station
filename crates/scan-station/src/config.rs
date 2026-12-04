@@ -128,7 +128,7 @@ pub struct FilesystemConfig {
 }
 
 #[cfg(feature = "papra")]
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct PapraConfig {
     pub api_url: String,
     pub api_key: String,
@@ -139,22 +139,96 @@ pub struct PapraConfig {
     pub retry: RetryConfig,
 }
 
+#[cfg(feature = "papra")]
+impl std::fmt::Debug for PapraConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PapraConfig")
+            .field("api_url", &self.api_url)
+            .field("api_key", &"[REDACTED]")
+            .field("organization_id", &self.organization_id)
+            .field("ocr_language", &self.ocr_language)
+            .field("retry", &self.retry)
+            .finish()
+    }
+}
+
 #[cfg(feature = "paperless")]
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct PaperlessConfig {
     pub api_url: String,
     pub token: String,
     pub title: Option<String>,
-    pub correspondent: Option<String>,
-    pub document_type: Option<String>,
-    pub tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub correspondent: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    pub document_type: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_vec_u64")]
+    pub tags: Option<Vec<u64>>,
 
     #[serde(default)]
     pub retry: RetryConfig,
 }
 
+#[cfg(feature = "paperless")]
+impl std::fmt::Debug for PaperlessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaperlessConfig")
+            .field("api_url", &self.api_url)
+            .field("token", &"[REDACTED]")
+            .field("title", &self.title)
+            .field("correspondent", &self.correspondent)
+            .field("document_type", &self.document_type)
+            .field("tags", &self.tags)
+            .field("retry", &self.retry)
+            .finish()
+    }
+}
+
+#[cfg(feature = "paperless")]
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IntOrNumericStr {
+    Int(u64),
+    Str(String),
+}
+
+#[cfg(feature = "paperless")]
+impl IntOrNumericStr {
+    fn into_u64<E: serde::de::Error>(self) -> std::result::Result<u64, E> {
+        match self {
+            Self::Int(n) => Ok(n),
+            Self::Str(s) => s.trim().parse::<u64>().map_err(|_| {
+                E::custom(format!(
+                    "Paperless-NGX expects numeric primary key IDs (e.g. 1), got '{s}'"
+                ))
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "paperless")]
+fn deserialize_opt_u64<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<IntOrNumericStr>::deserialize(deserializer)?;
+    opt.map(IntOrNumericStr::into_u64).transpose()
+}
+
+#[cfg(feature = "paperless")]
+fn deserialize_opt_vec_u64<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<IntOrNumericStr>>::deserialize(deserializer)?;
+    opt.map(|items| items.into_iter().map(IntOrNumericStr::into_u64).collect())
+        .transpose()
+}
+
 #[cfg(feature = "s3")]
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct S3Config {
     pub bucket: String,
     pub region: Option<String>,
@@ -165,6 +239,27 @@ pub struct S3Config {
 
     #[serde(default)]
     pub retry: RetryConfig,
+}
+
+#[cfg(feature = "s3")]
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .field("prefix", &self.prefix)
+            .field(
+                "access_key_id",
+                &self.access_key_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("retry", &self.retry)
+            .finish()
+    }
 }
 
 #[cfg(feature = "gdrive")]
@@ -480,6 +575,39 @@ path = "/backup"
 "#;
         let config = load_from_str(toml).unwrap();
         assert_eq!(config.backends.len(), 2);
+    }
+
+    #[cfg(feature = "paperless")]
+    #[test]
+    fn paperless_accepts_numeric_ids_and_rejects_tag_names() {
+        let valid = r#"
+[[backends]]
+type = "paperless"
+api_url = "https://paperless.example.com"
+token = "tok"
+correspondent = 2
+document_type = "5"
+tags = [1, "7"]
+"#;
+        let cfg = load_from_str(valid).unwrap();
+        match &cfg.backends[0] {
+            BackendConfig::Paperless(p) => {
+                assert_eq!(p.correspondent, Some(2));
+                assert_eq!(p.document_type, Some(5));
+                assert_eq!(p.tags.as_deref(), Some(&[1, 7][..]));
+            }
+            _ => panic!("expected paperless backend"),
+        }
+
+        let invalid = r#"
+[[backends]]
+type = "paperless"
+api_url = "https://paperless.example.com"
+token = "tok"
+tags = ["scanned"]
+"#;
+        let err = load_from_str(invalid).unwrap_err();
+        assert!(err.to_string().contains("numeric"), "got: {err}");
     }
 
     #[test]

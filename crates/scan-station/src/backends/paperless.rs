@@ -1,3 +1,4 @@
+use crate::backends::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT};
 use crate::config::PaperlessConfig;
 use crate::error::{Result, ScanStationError};
 use async_trait::async_trait;
@@ -9,24 +10,58 @@ pub struct PaperlessBackend {
     api_url: String,
     token: String,
     title: Option<String>,
-    correspondent: Option<String>,
-    document_type: Option<String>,
-    tags: Option<Vec<String>>,
+    correspondent: Option<u64>,
+    document_type: Option<u64>,
+    tags: Option<Vec<u64>>,
+}
+
+impl std::fmt::Debug for PaperlessBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaperlessBackend")
+            .field("api_url", &self.api_url)
+            .field("token", &"[REDACTED]")
+            .field("title", &self.title)
+            .field("correspondent", &self.correspondent)
+            .field("document_type", &self.document_type)
+            .field("tags", &self.tags)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PaperlessBackend {
+    /// Construct a [`PaperlessBackend`] from configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanStationError::Config`] if `api_url` or `token` is empty
+    /// or building the HTTP client fails.
     pub fn new(config: &PaperlessConfig) -> Result<Self> {
-        let client = Client::builder().build().map_err(|e| {
-            ScanStationError::Config(format!("paperless: failed to build HTTP client: {e}"))
-        })?;
+        if config.api_url.trim().is_empty() {
+            return Err(ScanStationError::Config(
+                "paperless: api_url must not be empty".into(),
+            ));
+        }
+        if config.token.trim().is_empty() {
+            return Err(ScanStationError::Config(
+                "paperless: token must not be empty".into(),
+            ));
+        }
+
+        let client = Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| {
+                ScanStationError::Config(format!("paperless: failed to build HTTP client: {e}"))
+            })?;
 
         Ok(Self {
             client,
             api_url: config.api_url.trim_end_matches('/').to_owned(),
             token: config.token.clone(),
             title: config.title.clone(),
-            correspondent: config.correspondent.clone(),
-            document_type: config.document_type.clone(),
+            correspondent: config.correspondent,
+            document_type: config.document_type,
             tags: config.tags.clone(),
         })
     }
@@ -38,7 +73,7 @@ impl PaperlessBackend {
 
 #[async_trait]
 impl super::Backend for PaperlessBackend {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "paperless"
     }
 
@@ -63,15 +98,15 @@ impl super::Backend for PaperlessBackend {
         if let Some(ref title) = self.title {
             form = form.text("title", title.clone());
         }
-        if let Some(ref correspondent) = self.correspondent {
-            form = form.text("correspondent", correspondent.clone());
+        if let Some(correspondent) = self.correspondent {
+            form = form.text("correspondent", correspondent.to_string());
         }
-        if let Some(ref doc_type) = self.document_type {
-            form = form.text("document_type", doc_type.clone());
+        if let Some(doc_type) = self.document_type {
+            form = form.text("document_type", doc_type.to_string());
         }
         if let Some(ref tags) = self.tags {
             for tag in tags {
-                form = form.text("tags", tag.clone());
+                form = form.text("tags", tag.to_string());
             }
         }
 
@@ -138,15 +173,15 @@ mod tests {
             api_url: url.into(),
             token: "test-token-abc".into(),
             title: Some("Test Scan".into()),
-            correspondent: None,
-            document_type: None,
-            tags: Some(vec!["scan".into(), "test".into()]),
+            correspondent: Some(3),
+            document_type: Some(9),
+            tags: Some(vec![1, 4]),
             retry: RetryConfig::default(),
         }
     }
 
     #[tokio::test]
-    async fn uploads_successfully() {
+    async fn uploads_successfully_with_numeric_metadata_fields() {
         let server = MockServer::start().await;
 
         Mock::given(method("POST"))
@@ -162,6 +197,22 @@ mod tests {
         std::fs::write(tmp.path(), b"fake pdf").unwrap();
 
         backend.upload(tmp.path()).await.unwrap();
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let body = String::from_utf8_lossy(&received[0].body);
+        assert!(body.contains("name=\"document\""), "body: {body}");
+        assert!(body.contains("Test Scan"), "body: {body}");
+        assert!(
+            body.contains("name=\"correspondent\"\r\n\r\n3"),
+            "body: {body}"
+        );
+        assert!(
+            body.contains("name=\"document_type\"\r\n\r\n9"),
+            "body: {body}"
+        );
+        assert!(body.contains("name=\"tags\"\r\n\r\n1"), "body: {body}");
+        assert!(body.contains("name=\"tags\"\r\n\r\n4"), "body: {body}");
     }
 
     #[tokio::test]
@@ -201,7 +252,6 @@ mod tests {
     async fn uses_token_auth_not_bearer() {
         let server = MockServer::start().await;
 
-        // Only match if the exact "Token" prefix is used (not "Bearer")
         Mock::given(method("POST"))
             .and(header("Authorization", "Token test-token-abc"))
             .respond_with(ResponseTemplate::new(200))
@@ -213,7 +263,6 @@ mod tests {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"fake pdf").unwrap();
 
-        // This will succeed only if the auth header is correct
         backend.upload(tmp.path()).await.unwrap();
     }
 }
