@@ -32,6 +32,7 @@ services:
       # Optional scan overrides (forwarded only when set in .env / shell so they
       # do not silently override values configured in config.toml):
       - SCAN_VENDOR
+      - SCAN_USB_MATCH
       - SCAN_DPI
       - SCAN_MODE
       - SCAN_FILE_PREFIX
