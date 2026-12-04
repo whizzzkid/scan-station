@@ -1,5 +1,5 @@
 use crate::error::{Result, ScanStationError};
-use regex::Regex;
+use chrono::format::{Item, StrftimeItems};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -65,7 +65,7 @@ fn default_file_prefix() -> String {
     "scan".into()
 }
 fn default_date_format() -> String {
-    "%Y-%m-%d-%H%M%S-%3f-%Z".into()
+    "%Y-%m-%d-%H%M%S-%3f".into()
 }
 fn default_scan_program() -> String {
     "/app/sane-scan-pdf/scan".into()
@@ -177,111 +177,187 @@ pub struct GoogleDriveConfig {
     pub retry: RetryConfig,
 }
 
-/// Substitute `${VAR_NAME}` patterns in a string with environment variable values.
+/// Substitute `${VAR_NAME}` placeholders inside a parsed TOML string value.
 ///
-/// Skips TOML comment lines (lines whose first non-whitespace character is `#`).
-/// Uses `replace_all` with a closure for single-pass substitution (no double-replace risk).
-fn substitute_env_vars(input: &str) -> Result<String> {
-    let re = Regex::new(r"\$\{([^}]+)\}")
-        .map_err(|e| ScanStationError::Config(format!("invalid regex: {e}")))?;
-    let mut output_lines = Vec::new();
-    let mut errors = Vec::new();
+/// Operating on parsed [`toml::Value::String`] nodes prevents environment values
+/// containing quotes, backslashes, newlines, or `#` from corrupting TOML syntax,
+/// and ignores TOML comments automatically.
+fn substitute_in_string(input: &str, errors: &mut Vec<String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
 
-    for line in input.lines() {
-        if line.trim_start().starts_with('#') {
-            output_lines.push(line.to_owned());
-            continue;
-        }
-
-        let result_line = re.replace_all(line, |caps: &regex::Captures| {
-            let var_name = &caps[1];
+    while let Some(open) = rest.find("${") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find('}') {
+            let var_name = &after_open[..close];
             match std::env::var(var_name) {
-                Ok(value) => value,
-                Err(_) => {
-                    if !errors.contains(&var_name.to_owned()) {
+                Ok(val) if !val.is_empty() => out.push_str(&val),
+                _ => {
+                    if !var_name.is_empty() && !errors.iter().any(|existing| existing == var_name) {
                         errors.push(var_name.to_owned());
                     }
-                    caps[0].to_owned()
                 }
             }
-        });
-        output_lines.push(result_line.into_owned());
+            rest = &after_open[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
     }
 
-    if !errors.is_empty() {
+    out.push_str(rest);
+    out
+}
+
+fn substitute_value_env_vars(value: &mut toml::Value, errors: &mut Vec<String>) {
+    match value {
+        toml::Value::String(s) => {
+            if s.contains("${") {
+                *s = substitute_in_string(s, errors);
+            }
+        }
+        toml::Value::Array(items) => {
+            for item in items {
+                substitute_value_env_vars(item, errors);
+            }
+        }
+        toml::Value::Table(table) => {
+            for (_, v) in table.iter_mut() {
+                substitute_value_env_vars(v, errors);
+            }
+        }
+        toml::Value::Integer(_)
+        | toml::Value::Float(_)
+        | toml::Value::Boolean(_)
+        | toml::Value::Datetime(_) => {}
+    }
+}
+
+fn has_path_separator(s: &str) -> bool {
+    s.contains('/') || s.contains('\\')
+}
+
+/// Validate scan settings and backend-invariant fields on [`AppConfig`].
+///
+/// # Errors
+///
+/// Returns [`ScanStationError::Config`] if `dpi` is zero, `vendor` or `file_prefix`
+/// is empty or contains path separators, or `date_format` contains invalid
+/// `strftime` specifiers or path separators.
+pub fn validate(config: &AppConfig) -> Result<()> {
+    if config.scan.dpi == 0 {
+        return Err(ScanStationError::Config(
+            "scan.dpi must be greater than 0".into(),
+        ));
+    }
+    if config.scan.vendor.trim().is_empty() || has_path_separator(&config.scan.vendor) {
         return Err(ScanStationError::Config(format!(
-            "missing environment variables: {}",
-            errors.join(", ")
+            "invalid scan.vendor '{}'",
+            config.scan.vendor
         )));
     }
-
-    Ok(output_lines.join("\n"))
+    if config.scan.file_prefix.trim().is_empty() || has_path_separator(&config.scan.file_prefix) {
+        return Err(ScanStationError::Config(format!(
+            "invalid scan.file_prefix '{}'",
+            config.scan.file_prefix
+        )));
+    }
+    if config.scan.date_format.trim().is_empty()
+        || has_path_separator(&config.scan.date_format)
+        || StrftimeItems::new(&config.scan.date_format).any(|item| matches!(item, Item::Error))
+    {
+        return Err(ScanStationError::Config(format!(
+            "invalid scan.date_format '{}'",
+            config.scan.date_format
+        )));
+    }
+    Ok(())
 }
 
 /// Load configuration with a three-tier fallback:
 ///
-/// 1. If the TOML file at `path` exists -> load and parse it
-/// 2. If no file -> build config from environment variables with defaults
-/// 3. CLI flags override both (handled by the caller)
+/// 1. If the TOML file at `path` exists -> load, resolve `${ENV_VAR}`, and apply `SCAN_*` overrides
+/// 2. If no file -> build config from `SCAN_*` environment variables with defaults
+/// 3. CLI flags override both (handled by the caller, followed by [`validate`])
 ///
-/// Docker users can run with just env vars (e.g., `SCAN_DPI=600`)
-/// and no config file. Power users mount a TOML for multi-backend setups.
+/// # Errors
+///
+/// Returns [`ScanStationError::Config`] if reading or parsing the TOML file fails,
+/// a referenced `${ENV_VAR}` is unset or empty, or an override/field fails validation.
 pub fn load(path: &Path) -> Result<AppConfig> {
     if path.exists() {
         tracing::info!(path = %path.display(), "loading config from file");
         load_from_file(path)
     } else {
         tracing::info!("no config file found, using environment variables and defaults");
-        Ok(load_from_env())
+        load_from_env()
     }
+}
+
+fn parse_and_substitute(toml_str: &str, source_label: &str) -> Result<AppConfig> {
+    let mut value: toml::Value = toml::from_str(toml_str)
+        .map_err(|e| ScanStationError::Config(format!("failed to parse {source_label}: {e}")))?;
+
+    let mut errors = Vec::new();
+    substitute_value_env_vars(&mut value, &mut errors);
+
+    if !errors.is_empty() {
+        return Err(ScanStationError::Config(format!(
+            "missing or empty environment variables: {}",
+            errors.join(", ")
+        )));
+    }
+
+    let config: AppConfig = value
+        .try_into()
+        .map_err(|e| ScanStationError::Config(format!("failed to parse {source_label}: {e}")))?;
+
+    Ok(config)
 }
 
 fn load_from_file(path: &Path) -> Result<AppConfig> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ScanStationError::Config(format!("failed to read {}: {e}", path.display())))?;
 
-    let substituted = substitute_env_vars(&raw)?;
-
-    let mut config: AppConfig = toml::from_str(&substituted).map_err(|e| {
-        ScanStationError::Config(format!("failed to parse {}: {e}", path.display()))
-    })?;
-
-    apply_env_overrides(&mut config);
+    let mut config = parse_and_substitute(&raw, &path.display().to_string())?;
+    apply_env_overrides(&mut config)?;
+    validate(&config)?;
     Ok(config)
 }
 
 /// Build config entirely from environment variables with sensible defaults.
-///
-/// Recognized env vars:
-///   SCAN_VENDOR        scanner vendor (default: fujitsu)
-///   SCAN_DPI           scan resolution (default: 300)
-///   SCAN_MODE          color mode (default: Color)
-///   SCAN_FILE_PREFIX   filename prefix (default: scan)
-///   SCAN_DATE_FORMAT   chrono timestamp format
-///   SCAN_PROGRAM       path to sane-scan-pdf binary
-///   SCAN_TMP_DIR       temp directory for scan output
-///   SCAN_OUTPUT_DIR    filesystem backend path (default: /scans)
-fn load_from_env() -> AppConfig {
+fn load_from_env() -> Result<AppConfig> {
     let mut config = AppConfig {
         scan: ScanConfig::default(),
         backends: vec![BackendConfig::Filesystem(FilesystemConfig {
-            path: PathBuf::from(
-                std::env::var("SCAN_OUTPUT_DIR").unwrap_or_else(|_| "/scans".into()),
-            ),
+            path: PathBuf::from("/scans"),
             retry: RetryConfig::default(),
         })],
     };
 
-    apply_env_overrides(&mut config);
-    config
+    apply_env_overrides(&mut config)?;
+    validate(&config)?;
+    Ok(config)
 }
 
-/// Apply SCAN_* environment variable overrides on top of any config.
-fn apply_env_overrides(config: &mut AppConfig) {
+/// Apply `SCAN_*` environment variable overrides on top of any config.
+fn apply_env_overrides(config: &mut AppConfig) -> Result<()> {
     if let Ok(v) = std::env::var("SCAN_VENDOR") {
         config.scan.vendor = v;
     }
-    if let Some(dpi) = std::env::var("SCAN_DPI").ok().and_then(|v| v.parse().ok()) {
+    if let Ok(raw) = std::env::var("SCAN_DPI") {
+        let dpi: u32 = raw.parse().map_err(|_| {
+            ScanStationError::Config(format!(
+                "invalid SCAN_DPI '{raw}': expected positive integer"
+            ))
+        })?;
+        if dpi == 0 {
+            return Err(ScanStationError::Config(
+                "invalid SCAN_DPI '0': must be greater than 0".into(),
+            ));
+        }
         config.scan.dpi = dpi;
     }
     if let Ok(v) = std::env::var("SCAN_MODE") {
@@ -299,13 +375,25 @@ fn apply_env_overrides(config: &mut AppConfig) {
     if let Ok(v) = std::env::var("SCAN_TMP_DIR") {
         config.scan.tmp_dir = PathBuf::from(v);
     }
+    #[allow(irrefutable_let_patterns)]
+    if let Ok(v) = std::env::var("SCAN_OUTPUT_DIR")
+        && config.backends.len() == 1
+        && let BackendConfig::Filesystem(fs) = &mut config.backends[0]
+    {
+        fs.path = PathBuf::from(v);
+    }
+    Ok(())
 }
 
 /// Load configuration from a TOML string (useful for tests).
+///
+/// # Errors
+///
+/// Returns [`ScanStationError::Config`] if parsing, `${ENV_VAR}` resolution,
+/// or validation fails.
 pub fn load_from_str(toml_str: &str) -> Result<AppConfig> {
-    let substituted = substitute_env_vars(toml_str)?;
-    let config: AppConfig = toml::from_str(&substituted)
-        .map_err(|e| ScanStationError::Config(format!("failed to parse config: {e}")))?;
+    let config = parse_and_substitute(toml_str, "config")?;
+    validate(&config)?;
     Ok(config)
 }
 
@@ -396,22 +484,39 @@ path = "/backup"
 
     #[test]
     #[serial]
-    fn env_substitution_works() {
-        unsafe { std::env::set_var("TEST_SCAN_STATION_KEY", "secret123") };
+    fn env_substitution_handles_quotes_comments_and_special_chars() {
+        unsafe {
+            std::env::set_var("TEST_SCAN_STATION_KEY", "sec\"ret\\123#ok");
+        }
         let toml = r#"
+# Full-line comment with ${UNSET_IN_COMMENT}
 [[backends]]
-type = "filesystem"
+type = "filesystem" # inline comment with ${ALSO_UNSET_IN_COMMENT}
 path = "${TEST_SCAN_STATION_KEY}/scans"
 "#;
         let config = load_from_str(toml).unwrap();
         match &config.backends[0] {
             BackendConfig::Filesystem(fs) => {
-                assert_eq!(fs.path, PathBuf::from("secret123/scans"));
+                assert_eq!(fs.path, PathBuf::from("sec\"ret\\123#ok/scans"));
             }
             #[allow(unreachable_patterns)]
             _ => panic!("expected filesystem backend"),
         }
         unsafe { std::env::remove_var("TEST_SCAN_STATION_KEY") };
+    }
+
+    #[test]
+    #[serial]
+    fn empty_env_var_returns_error() {
+        unsafe { std::env::set_var("TEST_EMPTY_SECRET", "") };
+        let toml = r#"
+[[backends]]
+type = "filesystem"
+path = "${TEST_EMPTY_SECRET}/scans"
+"#;
+        let err = load_from_str(toml).unwrap_err();
+        assert!(err.to_string().contains("TEST_EMPTY_SECRET"), "got: {err}");
+        unsafe { std::env::remove_var("TEST_EMPTY_SECRET") };
     }
 
     #[test]
@@ -424,6 +529,16 @@ path = "${DEFINITELY_DOES_NOT_EXIST_XYZ}/scans"
         let err = load_from_str(toml).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("DEFINITELY_DOES_NOT_EXIST_XYZ"), "got: {msg}");
+    }
+
+    #[test]
+    fn invalid_date_format_returns_error() {
+        let toml = r#"
+[scan]
+date_format = "%Q-broken"
+"#;
+        let err = load_from_str(toml).unwrap_err();
+        assert!(err.to_string().contains("date_format"), "got: {err}");
     }
 
     #[test]
@@ -446,7 +561,7 @@ path = "/scans"
     #[test]
     #[serial]
     fn load_from_env_returns_defaults() {
-        let config = load_from_env();
+        let config = load_from_env().unwrap();
         assert_eq!(config.scan.vendor, "fujitsu");
         assert_eq!(config.scan.dpi, 300);
         assert_eq!(config.backends.len(), 1);
@@ -465,7 +580,7 @@ path = "/scans"
             std::env::set_var("SCAN_DPI", "600");
             std::env::set_var("SCAN_MODE", "Gray");
         }
-        let config = load_from_env();
+        let config = load_from_env().unwrap();
         assert_eq!(config.scan.vendor, "canon");
         assert_eq!(config.scan.dpi, 600);
         assert_eq!(config.scan.mode, "Gray");
@@ -478,9 +593,18 @@ path = "/scans"
 
     #[test]
     #[serial]
+    fn invalid_scan_dpi_env_returns_error() {
+        unsafe { std::env::set_var("SCAN_DPI", "not-a-number") };
+        let err = load_from_env().unwrap_err();
+        unsafe { std::env::remove_var("SCAN_DPI") };
+        assert!(err.to_string().contains("SCAN_DPI"), "got: {err}");
+    }
+
+    #[test]
+    #[serial]
     fn env_output_dir_overrides_filesystem_path() {
         unsafe { std::env::set_var("SCAN_OUTPUT_DIR", "/custom/path") };
-        let config = load_from_env();
+        let config = load_from_env().unwrap();
         match &config.backends[0] {
             BackendConfig::Filesystem(fs) => assert_eq!(fs.path, PathBuf::from("/custom/path")),
             #[allow(unreachable_patterns)]
