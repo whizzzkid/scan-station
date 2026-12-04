@@ -11,6 +11,10 @@ RUN cargo build --release -p scan-station --features all-backends \
 # Stage 2: Minimal runtime image
 FROM debian:bookworm-slim
 
+LABEL org.opencontainers.image.description="Headless scanner-button-to-PDF server for SBCs with Papra / Paperless-NGX / S3 / Google Drive / local folder uploads."
+LABEL org.opencontainers.image.source="https://github.com/whizzzkid/scan-station"
+LABEL org.opencontainers.image.licenses="MIT"
+
 WORKDIR /app
 
 # Runtime deps for sane-scan-pdf + scan-station
