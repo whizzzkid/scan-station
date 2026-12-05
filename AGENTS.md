@@ -68,7 +68,7 @@ example/                                # copy-to-server Docker setup
 conf/
   scanbd.conf                           # scanbd daemon config
   start-scanbd                          # persists container env -> discover-scanner -> scanbd
-  scanbd-trigger                        # restores /run/scan-station.env -> scan-station scan
+  scanbd-trigger                        # restores /run/scan-station.env -> scan-station scan --background-upload
 Dockerfile                              # multi-stage build, no baked config
 .github/workflows/
   ci.yml                                # tests, pedantic clippy, Docker pipeline smoke tests

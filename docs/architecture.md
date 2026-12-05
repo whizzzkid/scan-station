@@ -12,13 +12,15 @@ configured backends in parallel.
 flowchart TD
     Scanner["USB Scanner (ScanSnap)"] -->|"button press"| Scanbd["scanbd daemon"]
     Scanbd -->|"execle() trigger"| Trigger["/etc/scanbd/scripts/scan-station"]
-    Trigger -->|"sources /run/scan-station.env"| CLI["scan-station scan"]
+    Trigger -->|"sources /run/scan-station.env"| CLI["scan-station scan --background-upload"]
     CLI -->|"validates backends, runs sane-scan-pdf"| TempPDF["/tmp/scan-station/*.pdf"]
-    TempPDF -->|"Uploader::upload_all (JoinSet)"| FS["Filesystem (/scans/)"]
-    TempPDF -->|"Uploader::upload_all (JoinSet)"| Papra["Papra API"]
-    TempPDF -->|"Uploader::upload_all (JoinSet)"| Paperless["Paperless-NGX API"]
-    TempPDF -->|"Uploader::upload_all (JoinSet)"| S3["S3 / MinIO"]
-    TempPDF -->|"Uploader::upload_all (JoinSet)"| GDrive["Google Drive"]
+    CLI -->|"exits, scanbd polls again"| Scanbd
+    TempPDF -->|"detached: scan-station upload --remove"| Upload["Uploader"]
+    Upload -->|"upload_all (JoinSet)"| FS["Filesystem (/scans/)"]
+    Upload -->|"upload_all (JoinSet)"| Papra["Papra API"]
+    Upload -->|"upload_all (JoinSet)"| Paperless["Paperless-NGX API"]
+    Upload -->|"upload_all (JoinSet)"| S3["S3 / MinIO"]
+    Upload -->|"upload_all (JoinSet)"| GDrive["Google Drive"]
 ```
 
 ## Container Startup
@@ -42,7 +44,10 @@ flowchart LR
 3. `scanbd` runs in the foreground (`-d1 -f`):
    - Polls the scanner for button presses
    - On button press, executes `/etc/scanbd/scripts/scan-station`, which sources `/run/scan-station.env` and `exec`s
-     `scan-station scan`
+     `scan-station scan --background-upload`
+   - `scanbd` waits for that script before polling the button again, so the scan stays in the foreground (it owns
+     the device) and the upload runs in a detached `scan-station upload --remove <pdf>` child. The child is reparented
+     to PID 1; run the container with `init: true` (`docker run --init`) so finished uploads are reaped
 
 ## Binaries
 
