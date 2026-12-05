@@ -185,6 +185,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(mock_scanner_exec)]
     async fn run_errors_when_scan_program_produces_no_pdf() {
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("noop-scan.sh");
@@ -252,6 +253,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(mock_scanner_exec)]
     async fn run_applies_default_orientation() {
         let tmp = tempfile::tempdir().unwrap();
         let fixture = tmp.path().join("fixture.pdf");
@@ -281,6 +283,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(mock_scanner_exec)]
     async fn run_removes_pdf_when_reorient_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let fixture = tmp.path().join("fixture.pdf");
@@ -300,6 +303,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(mock_scanner_exec)]
     async fn run_skips_reorient_when_disabled() {
         let tmp = tempfile::tempdir().unwrap();
         let fixture = tmp.path().join("fixture.pdf");

@@ -312,6 +312,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(mock_scanner_exec)]
     async fn scan_falls_back_when_primary_backend_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let script = write_mock_scanner(tmp.path()).await;
@@ -355,6 +356,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(mock_scanner_exec)]
     async fn scan_preserves_temp_pdf_when_upload_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let script = write_mock_scanner(tmp.path()).await;
