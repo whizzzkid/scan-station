@@ -44,6 +44,22 @@ Scanned PDFs land in `/ingest` on your host. That's it.
 See the [example/](example/) folder for a complete setup with `docker-compose.yml`, `.env.example`, and `config.toml`
 ready to copy to your server.
 
+## Upgrading from v1 (breaking changes)
+
+v2 replaces the v1 shell-script image (`scan.sh` + `discover.sh`) with the Rust `scan-station` binary. Before you pull
+v2, check each of these:
+
+| v1 | v2 | What to do |
+|---|---|---|
+| Lowercase env vars `vendor`, `dpi`, `mode`, `file_prefix`, `date_format` | `SCAN_VENDOR`, `SCAN_DPI`, `SCAN_MODE`, `SCAN_FILE_PREFIX`, `SCAN_DATE_FORMAT` | Rename them. Old names are ignored silently, so the defaults apply and a non-Fujitsu scanner is not found at startup |
+| `date_format` uses GNU `date` syntax (`%3N`, `%Z`) | `SCAN_DATE_FORMAT` uses Chrono `strftime` (`%3f`) | Rewrite custom formats. The default changed to `%Y-%m-%d-%H%M%S-%3f`, so filenames no longer end in a timezone |
+| Custom scripts overlaid at `/etc/scanbd/scripts/scan.sh` | That script no longer runs; the button calls `/etc/scanbd/scripts/scan-station` | Point `SCAN_PROGRAM` at your scan engine instead of overlaying the script |
+| Pages saved as scanned (often upside down, back page first) | Pages rotated 180° and reversed by default | Set `SCAN_ROTATE=0` and `SCAN_PAGE_ORDER=normal` to keep the v1 output |
+| Scan blocks the button until done | Uploads run in a detached background process | Add `init: true` to the compose service (`docker run --init`) so finished uploads are reaped |
+
+New in v2 and optional: an `/etc/scan-station/config.toml` file for multiple upload backends (Papra, Paperless-NGX,
+S3, Google Drive) and fallbacks. With no config file, v2 behaves like v1 and writes PDFs to `/scans`.
+
 ## Configuration
 
 `scan-station` resolves configuration in layers (later layers override earlier ones):
@@ -53,9 +69,8 @@ ready to copy to your server.
 3. **Environment variables** — `SCAN_*` env vars override scan settings (`SCAN_OUTPUT_DIR` overrides single-dir output)
 4. **CLI flags** — `--vendor`, `--dpi`, `--mode` override all of the above
 
-> **Upgrading from the shell-script image:** the old lowercase env vars (`vendor`, `dpi`, `mode`) are no longer
-> read. Rename them to `SCAN_VENDOR`, `SCAN_DPI`, and `SCAN_MODE`, otherwise the image silently falls back to the
-> defaults (and a non-Fujitsu scanner is not found at startup).
+> **Upgrading from v1:** the lowercase env vars are no longer read. See
+> [Upgrading from v1](#upgrading-from-v1-breaking-changes).
 
 ### Environment Variables (simplest)
 
