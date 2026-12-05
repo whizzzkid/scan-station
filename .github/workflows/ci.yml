@@ -61,11 +61,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy (default features)
-        run: cargo clippy --workspace -- -D warnings
+      - name: Clippy (default features, pedantic)
+        run: cargo clippy --workspace --all-targets -- -D clippy::pedantic -D warnings
 
-      - name: Clippy (all backends)
-        run: cargo clippy --workspace --features all-backends -- -D warnings
+      - name: Clippy (all backends, pedantic)
+        run: cargo clippy --workspace --features all-backends --all-targets -- -D clippy::pedantic -D warnings
 
   docker:
     runs-on: ubuntu-latest
@@ -85,7 +85,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify binaries exist and run
+      - name: Verify binaries and runtime pipeline
         run: |
           echo "=== scan-station --help ==="
           docker run --rm scan-station:test scan-station --help
@@ -96,14 +96,55 @@ jobs:
           echo "=== scan-station validate (no config, defaults) ==="
           docker run --rm scan-station:test scan-station validate
 
+          echo "=== Verify sane-scan-pdf per-page PNM -> PDF pipeline (-v) ==="
+          docker run --rm scan-station:test bash -c '
+            set -euo pipefail
+            mkdir -p /tmp/repro
+            {
+              echo "P3"
+              echo "16 16"
+              echo "255"
+              for i in $(seq 1 256); do echo "10 20 30"; done
+            } > /tmp/repro/page-0001.pnm
+            UNPAPER=0 SEARCHABLE=0 LANGUAGE=eng RESOLUTION=300 PGWIDTHIN=8.5 PGHEIGHTIN=11 \
+              SKIP_EMPTY_PAGES=1 WHITE_THRESHOLD=99.8 BRIGHTNESS_CONTRAST="" \
+              VERBOSE=1 LOCKFILE=/tmp/repro/lock \
+              /app/sane-scan-pdf/scan_perpage /tmp/repro/page-0001.pnm
+            test -s /tmp/repro/page-0001.pnm.pdf
+          '
+
+          echo "=== Verify scanbd trigger restores container env across execle() ==="
+          docker run --rm \
+            -e TZ=America/Chicago \
+            -e SCAN_FILE_PREFIX=invoice \
+            -e PAPRA_API_KEY='tok_quote"hash#dollar$val' \
+            scan-station:test sh -c '
+              set -eu
+              sed "/^discover-scanner$/,\$d" /usr/local/bin/start-scanbd | sh
+              mkdir -p /tmp/mockbin /scans
+              cat > /tmp/mockbin/mock-scan << "EOF"
+          #!/bin/sh
+          out=""
+          while [ $# -gt 0 ]; do
+            if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+          done
+          printf "%%PDF-1.4\nmock\n" > "$out"
+          EOF
+              chmod +x /tmp/mockbin/mock-scan
+              echo "export SCAN_PROGRAM=/tmp/mockbin/mock-scan" >> /run/scan-station.env
+              env -i \
+                PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                HOME=/root \
+                USER=root \
+                PWD=/etc/scanbd/scripts \
+                SCANBD_DEVICE=fujitsu:libusb:001:002 \
+                SCANBD_ACTION=scan \
+                /etc/scanbd/scripts/scan-station
+              ls /scans/invoice-*.pdf
+            '
+
           echo "=== Check binary sizes ==="
           docker run --rm scan-station:test sh -c 'ls -lh /usr/local/bin/scan-station /usr/local/bin/discover-scanner'
-
-          echo "=== Check sane-scan-pdf exists ==="
-          docker run --rm scan-station:test test -f /app/sane-scan-pdf/scan
-
-          echo "=== Check scanbd trigger script ==="
-          docker run --rm scan-station:test cat /etc/scanbd/scripts/scan-station
 
           echo "=== Check image size ==="
           docker images scan-station:test --format '{{.Size}}'

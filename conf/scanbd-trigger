@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+if [ -r /run/scan-station.env ]; then
+    # shellcheck disable=SC1091
+    . /run/scan-station.env
+fi
+
+exec /usr/local/bin/scan-station scan

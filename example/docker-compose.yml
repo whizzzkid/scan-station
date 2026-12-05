@@ -2,16 +2,16 @@
 #
 # Usage:
 #   1. Copy this folder to your server
-#   2. Edit .env with your secrets
+#   2. cp .env.example .env && edit .env with your secrets
 #   3. Edit config.toml to enable the backends you want
 #   4. docker compose up -d
 #
 # Minimal setup (no config file, filesystem only):
-#   Just set volumes and run — scan-station works out of the box.
+#   Remove the ./config.toml volume mount and run `docker compose up -d`.
 
 services:
   scanner:
-    image: ghcr.io/whizzzkid/scan-station:latest
+    image: ${SCAN_STATION_IMAGE:-ghcr.io/whizzzkid/scan-station:latest}
     container_name: scanner
     hostname: scanner
     restart: always
@@ -19,21 +19,29 @@ services:
     # Required: USB device access for the scanner
     privileged: true
 
+    # Bound log files on SD-card-backed SBCs
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
     environment:
       - TZ=${TZ:-Etc/UTC}
 
-      # Scan settings (override defaults without a config file)
-      - SCAN_VENDOR=${SCAN_VENDOR:-fujitsu}
-      - SCAN_DPI=${SCAN_DPI:-300}
-      - SCAN_MODE=${SCAN_MODE:-Color}
-      - SCAN_FILE_PREFIX=${SCAN_FILE_PREFIX:-scan}
-      - SCAN_OUTPUT_DIR=/scans
+      # Optional scan overrides (forwarded only when set in .env / shell so they
+      # do not silently override values configured in config.toml):
+      - SCAN_VENDOR
+      - SCAN_DPI
+      - SCAN_MODE
+      - SCAN_FILE_PREFIX
+      - SCAN_OUTPUT_DIR
 
-      # Backend secrets (referenced as ${VAR} in config.toml)
-      - PAPRA_API_KEY=${PAPRA_API_KEY:-}
-      - PAPERLESS_TOKEN=${PAPERLESS_TOKEN:-}
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
+      # Backend secrets (forwarded only when set in .env / shell):
+      - PAPRA_API_KEY
+      - PAPERLESS_TOKEN
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
 
     volumes:
       # Required: scanned PDFs land here

@@ -15,9 +15,7 @@ jobs:
       - name: Derive tag to delete
         id: meta
         env:
-          # For PR close events, use the head branch name
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          # For branch delete events, use the ref name
           EVENT_REF: ${{ github.event.ref }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -38,24 +36,28 @@ jobs:
         run: |
           PACKAGE_NAME=$(echo "${REPO}" | cut -d'/' -f2)
           OWNER=$(echo "${REPO}" | cut -d'/' -f1)
+          DELETED=0
 
           # Try user endpoint first, fall back to org endpoint
           for OWNER_TYPE in users orgs; do
-            VERSION_ID=$(gh api \
+            VERSION_IDS=$(gh api --paginate \
               "/${OWNER_TYPE}/${OWNER}/packages/container/${PACKAGE_NAME}/versions" \
-              --jq ".[] | select(.metadata.container.tags[] == \"${TAG}\") | .id" \
+              --jq ".[] | select((.metadata.container.tags // []) | index(\"${TAG}\")) | .id" \
               2>/dev/null || true)
 
-            if [ -n "${VERSION_ID}" ]; then
-              echo "Deleting package version ${VERSION_ID} (tag: ${TAG}) via /${OWNER_TYPE}/"
-              gh api \
-                --method DELETE \
-                "/${OWNER_TYPE}/${OWNER}/packages/container/${PACKAGE_NAME}/versions/${VERSION_ID}" \
-                && break \
-                || echo "Failed via /${OWNER_TYPE}/, trying next..."
+            if [ -n "${VERSION_IDS}" ]; then
+              for VERSION_ID in ${VERSION_IDS}; do
+                echo "Deleting package version ${VERSION_ID} (tag: ${TAG}) via /${OWNER_TYPE}/"
+                if gh api \
+                  --method DELETE \
+                  "/${OWNER_TYPE}/${OWNER}/packages/container/${PACKAGE_NAME}/versions/${VERSION_ID}"; then
+                  DELETED=1
+                fi
+              done
+              [ "${DELETED}" -eq 1 ] && break
             fi
           done
 
-          if [ -z "${VERSION_ID}" ]; then
+          if [ "${DELETED}" -eq 0 ]; then
             echo "No package version found with tag: ${TAG}"
           fi

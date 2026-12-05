@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+# Persist container environment for scanbd action scripts.
+# Upstream scanbd invokes scripts via execle() with a minimal environment
+# (PATH, PWD, USER, HOME, SCANBD_DEVICE, SCANBD_ACTION), stripping container
+# variables such as TZ, RUST_LOG, SCAN_*, and backend API secrets.
+(
+    umask 077
+    unset PWD OLDPWD SHLVL _ SCANBD_DEVICE SCANBD_ACTION
+    export -p > /run/scan-station.env
+)
+
+discover-scanner
+exec scanbd -d1 -f

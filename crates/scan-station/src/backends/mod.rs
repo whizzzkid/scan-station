@@ -19,6 +19,22 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(any(
+    feature = "papra",
+    feature = "paperless",
+    feature = "s3",
+    feature = "gdrive"
+))]
+pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(any(
+    feature = "papra",
+    feature = "paperless",
+    feature = "s3",
+    feature = "gdrive"
+))]
+pub(crate) const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Result of a single backend upload attempt.
 #[derive(Debug)]
 pub struct UploadResult {
@@ -49,8 +65,22 @@ pub struct Uploader {
     backends: Vec<Arc<dyn Backend>>,
 }
 
+impl std::fmt::Debug for Uploader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.backends.iter().map(|b| b.name()).collect();
+        f.debug_struct("Uploader")
+            .field("backends", &names)
+            .finish()
+    }
+}
+
 impl Uploader {
-    /// Construct an Uploader from a list of backend configurations.
+    /// Construct an [`Uploader`] from a list of backend configurations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanStationError::Config`] if any backend configuration is invalid
+    /// or its HTTP client / credentials cannot be initialized.
     pub fn from_config(configs: &[BackendConfig]) -> Result<Self> {
         let mut backends: Vec<Arc<dyn Backend>> = Vec::with_capacity(configs.len());
         for config in configs {
@@ -60,6 +90,7 @@ impl Uploader {
     }
 
     /// Access the underlying backends (for validation).
+    #[must_use]
     pub fn backends(&self) -> &[Arc<dyn Backend>] {
         &self.backends
     }
@@ -142,6 +173,7 @@ async fn retry_upload(backend: &dyn Backend, path: &Path, retry: &RetryConfig) -
 }
 
 /// Factory: instantiate a backend from its configuration.
+#[allow(clippy::unnecessary_wraps)]
 fn create_backend(config: &BackendConfig) -> Result<Arc<dyn Backend>> {
     match config {
         BackendConfig::Filesystem(c) => Ok(Arc::new(filesystem::FilesystemBackend::new(c))),
@@ -161,6 +193,7 @@ fn create_backend(config: &BackendConfig) -> Result<Arc<dyn Backend>> {
 }
 
 /// Extract retry configs from backend configs (in the same order).
+#[must_use]
 pub fn extract_retry_configs(configs: &[BackendConfig]) -> Vec<RetryConfig> {
     configs
         .iter()
@@ -281,13 +314,12 @@ mod tests {
 
         let retries = vec![RetryConfig {
             max_retries: 2,
-            retry_delay_ms: 1, // 1ms for fast tests
+            retry_delay_ms: 1,
         }];
         let results = uploader.upload_all(Path::new("/fake.pdf"), &retries).await;
 
         assert_eq!(results.len(), 1);
         assert!(!results[0].success);
-        // 1 initial + 2 retries = 3 total calls
         assert_eq!(count.load(Ordering::SeqCst), 3);
     }
 

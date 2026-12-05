@@ -1308,7 +1308,6 @@ dependencies = [
  "hex",
  "hmac",
  "jsonwebtoken",
- "regex",
  "reqwest",
  "serde",
  "serde_json",

@@ -2,12 +2,13 @@
 
 [![Build](https://github.com/whizzzkid/scan-station/actions/workflows/release.yml/badge.svg?branch=main)](https://github.com/whizzzkid/scan-station/actions/workflows/release.yml)
 
-Headless scanning server for Fujitsu ScanSnap and similar devices. Press the button, get a PDF delivered to your document management system.
+Headless scanning server for Fujitsu ScanSnap and similar USB document scanners. Press the hardware button and get a
+PDF delivered to all of your document management systems in parallel.
 
 ## How It Works
 
 1. Press the scan button on the scanner
-2. `scanbd` detects the button press and calls `scan-station scan`
+2. `scanbd` detects the button press and invokes `/etc/scanbd/scripts/scan-station` (`scan-station scan`)
 3. The document is scanned to PDF via [sane-scan-pdf](https://github.com/rocketraman/sane-scan-pdf)
 4. The PDF is uploaded to all configured backends in parallel (filesystem, Papra, Paperless-NGX, S3, Google Drive)
 
@@ -37,15 +38,17 @@ docker compose up -d
 
 Scanned PDFs land in `/ingest` on your host. That's it.
 
-See the [example/](example/) folder for a complete setup with `docker-compose.yml`, `.env`, and `config.toml` ready to copy to your server.
+See the [example/](example/) folder for a complete setup with `docker-compose.yml`, `.env.example`, and `config.toml`
+ready to copy to your server.
 
 ## Configuration
 
-scan-station has three configuration layers (each overrides the previous):
+`scan-station` resolves configuration in layers (later layers override earlier ones):
 
 1. **Built-in defaults** — works with zero config (Fujitsu, 300 DPI, Color, saves to `/scans/`)
-2. **Environment variables** — override scan settings via Docker env vars
-3. **TOML config file** — mount at `/etc/scan-station/config.toml` for multi-backend setups
+2. **TOML config file** — mount at `/etc/scan-station/config.toml` for multi-backend setups (`${ENV_VAR}` resolved)
+3. **Environment variables** — `SCAN_*` env vars override scan settings (`SCAN_OUTPUT_DIR` overrides single-dir output)
+4. **CLI flags** — `--vendor`, `--dpi`, `--mode` override all of the above
 
 ### Environment Variables (simplest)
 
@@ -54,7 +57,7 @@ Customize scan settings without any config file:
 ```yaml
 environment:
   - TZ=America/Edmonton
-  - SCAN_VENDOR=fujitsu        # default: fujitsu
+  - SCAN_VENDOR=fujitsu        # default: fujitsu (used by both discover-scanner and scan-station)
   - SCAN_DPI=600               # default: 300
   - SCAN_MODE=Gray             # default: Color
   - SCAN_FILE_PREFIX=invoice   # default: scan
@@ -63,25 +66,26 @@ environment:
 
 | Env Var | Default | Description |
 |---------|---------|-------------|
-| `SCAN_VENDOR` | `fujitsu` | Scanner vendor for sane-scan-pdf |
-| `SCAN_DPI` | `300` | Scan resolution |
-| `SCAN_MODE` | `Color` | Color, Gray, or Lineart |
+| `SCAN_VENDOR` | `fujitsu` | Scanner vendor for `discover-scanner` and `sane-scan-pdf` |
+| `SCAN_DPI` | `300` | Scan resolution (positive integer) |
+| `SCAN_MODE` | `Color` | `Color`, `Gray`, or `Lineart` |
 | `SCAN_FILE_PREFIX` | `scan` | Filename prefix |
-| `SCAN_DATE_FORMAT` | `%Y-%m-%d-%H%M%S-%3f-%Z` | Chrono timestamp format |
+| `SCAN_DATE_FORMAT` | `%Y-%m-%d-%H%M%S-%3f` | Chrono `strftime` timestamp format |
 | `SCAN_OUTPUT_DIR` | `/scans` | Filesystem backend output path |
 | `SCAN_PROGRAM` | `/app/sane-scan-pdf/scan` | Path to scan engine |
 | `SCAN_TMP_DIR` | `/tmp/scan-station` | Temp directory |
 
 ### TOML Config File (for multi-backend setups)
 
-For advanced setups (uploading to Papra, S3, etc.), mount a TOML config file:
+For advanced setups (uploading to Papra, Paperless-NGX, S3, Google Drive), mount a TOML config file:
 
 ```yaml
 volumes:
   - ./config.toml:/etc/scan-station/config.toml:ro
 ```
 
-Secrets in the TOML use `${ENV_VAR}` syntax — resolved from Docker environment at runtime, so the config file is safe to commit.
+Secrets in the TOML use `${ENV_VAR}` syntax — resolved on parsed TOML string values at runtime, so the config file is
+safe to commit.
 
 ```toml
 [scan]
@@ -94,11 +98,12 @@ type = "filesystem"
 path = "/scans"
 ```
 
-Env vars (`SCAN_DPI`, etc.) still override values from the TOML file.
+Explicit `SCAN_*` environment variables still override `[scan]` values from the TOML file when set.
 
 ## Backends
 
-Each `[[backends]]` section defines an upload target. You can have multiple backends — they all receive the scanned PDF in parallel. You can even have multiple instances of the same backend type.
+Each `[[backends]]` section defines an upload target. You can configure multiple backends — they all receive the
+scanned PDF in parallel. You can also configure multiple instances of the same backend type.
 
 Every backend supports optional retry configuration:
 
@@ -110,6 +115,9 @@ retry_delay_ms = 2000    # default: 1000
 
 <details>
 <summary><strong>Filesystem</strong> — local directory (default)</summary>
+
+Writes atomically via a temporary file + rename in the destination directory so folder watchers never observe partial
+PDFs.
 
 ```toml
 [[backends]]
@@ -160,7 +168,9 @@ environment:
 <details>
 <summary><strong>Paperless-NGX</strong> — OCR and document management</summary>
 
-Uploads to [Paperless-NGX](https://docs.paperless-ngx.com) for automatic OCR, tagging, and document management.
+Uploads to [Paperless-NGX](https://docs.paperless-ngx.com) for automatic OCR, tagging, and document management. Note
+that Paperless-NGX's `post_document` endpoint expects numeric primary key IDs for `correspondent`, `document_type`, and
+`tags`.
 
 ```toml
 [[backends]]
@@ -168,7 +178,9 @@ type = "paperless"
 api_url = "https://paperless.example.com"
 token = "${PAPERLESS_TOKEN}"
 title = "Scanned Document"
-tags = ["scanned", "inbox"]
+correspondent = 1
+document_type = 2
+tags = [1, 4]
 
 [backends.retry]
 max_retries = 3
@@ -180,9 +192,9 @@ retry_delay_ms = 2000
 | `api_url` | yes | Paperless-NGX instance URL |
 | `token` | yes | API auth token (use `${ENV_VAR}`) |
 | `title` | no | Default document title |
-| `correspondent` | no | Default correspondent |
-| `document_type` | no | Default document type |
-| `tags` | no | List of tags to apply |
+| `correspondent` | no | Numeric correspondent ID |
+| `document_type` | no | Numeric document type ID |
+| `tags` | no | List of numeric tag IDs |
 
 Docker Compose environment:
 
@@ -203,7 +215,7 @@ Uploads to any S3-compatible object storage (AWS S3, MinIO, Backblaze B2, etc.).
 type = "s3"
 bucket = "my-scans"
 region = "us-east-1"
-prefix = "scans/2025/"
+prefix = "scans/2026/"
 access_key_id = "${AWS_ACCESS_KEY_ID}"
 secret_access_key = "${AWS_SECRET_ACCESS_KEY}"
 
@@ -212,7 +224,7 @@ max_retries = 3
 retry_delay_ms = 5000
 ```
 
-For **MinIO** or self-hosted S3, add the `endpoint` field:
+For **MinIO** or self-hosted path-style S3, add the `endpoint` field:
 
 ```toml
 [[backends]]
@@ -228,7 +240,7 @@ secret_access_key = "${MINIO_SECRET_KEY}"
 |-------|----------|-------------|
 | `bucket` | yes | S3 bucket name |
 | `region` | no | AWS region (default: `us-east-1`) |
-| `endpoint` | no | Custom endpoint URL (for MinIO, etc.) |
+| `endpoint` | no | Custom endpoint URL (uses path-style requests for MinIO, etc.) |
 | `prefix` | no | Object key prefix (e.g., `scans/`) |
 | `access_key_id` | yes | AWS access key or MinIO user |
 | `secret_access_key` | yes | AWS secret key or MinIO password |
@@ -351,42 +363,42 @@ scan-station --config config.toml scan --dpi 600 --mode Gray
 # Scan without uploading
 scan-station --config config.toml scan --no-upload
 
-# Upload an existing file
+# Upload an existing file (e.g. retrying a preserved scan from /tmp/scan-station/)
 scan-station --config config.toml upload /path/to/document.pdf
 
 # Validate config and test backend connectivity
 scan-station --config config.toml validate
 ```
 
-The `discover-scanner` binary detects USB scanners:
+The `discover-scanner` binary detects USB scanners (`--vendor` -> `SCAN_VENDOR` -> `[scan] vendor` -> `fujitsu`):
 
 ```sh
-# Auto-detect Fujitsu scanner
+# Auto-detect scanner
 discover-scanner
 
-# Specify vendor
+# Specify vendor explicitly
 discover-scanner --vendor canon
 ```
 
 ## Building from Source
 
 ```sh
-# Default (filesystem backend only, ~2MB)
+# Default (filesystem backend only, ~1-2MB)
 cargo build --release -p scan-station
 
-# All backends (~4-5MB)
+# All backends (~3-4MB)
 cargo build --release -p scan-station --features all-backends
 
 # Only the backends you need
 cargo build --release -p scan-station --features "filesystem,papra,s3"
 
-# Discovery binary (~1MB)
+# Discovery binary (~500KB)
 cargo build --release -p discover-scanner
 ```
 
 ## The Device
 
-These are pretty cheap to find used. I got mine for CA$5 from a [local electronics recycler](https://retail.era.ca).
+These are inexpensive to find used. I got mine for CA\$5 from a [local electronics recycler](https://retail.era.ca).
 
 | | |
 | --- | --- |
@@ -398,7 +410,7 @@ This is a duplex scanner (scans both sides at once) with a gravity-fed tray and 
 
 ### Non-Fujitsu Scanners
 
-Set the `vendor` field in `[scan]` or pass `--vendor` to `discover-scanner`:
+Set `SCAN_VENDOR=canon` in Docker environment, set `vendor` in `[scan]`, or pass `--vendor` to `discover-scanner`:
 
 ```toml
 [scan]
@@ -409,10 +421,10 @@ vendor = "canon"
 
 | Workflow | Trigger | What it does |
 |----------|---------|------------|
-| `ci.yml` | Every PR + push to main | `cargo test`, `cargo fmt --check`, `cargo clippy -D warnings` |
-| `test-image.yml` | Push to non-main branches | Builds Docker image tagged with branch name for device testing |
-| `cleanup-test-image.yml` | PR close + branch delete | Deletes branch-tagged test image from ghcr.io |
-| `release.yml` | Push to main | Auto-semver via release-please, Docker image (`:latest` + `:version`), binary artifacts |
+| `ci.yml` | Every PR + push to `main` | `cargo test`, `cargo fmt --check`, `cargo clippy -D clippy::pedantic`, Docker pipeline smoke tests |
+| `test-image.yml` | Push to non-`main` branches | Builds multi-arch Docker image tagged with branch name for device testing |
+| `cleanup-test-image.yml` | PR close + branch delete | Deletes branch-tagged test image from `ghcr.io` |
+| `release.yml` | Push to `main` | Auto-semver via `release-please`, Docker image (`:latest` + `:version`), binary artifacts |
 
 To test a branch on your device:
 
