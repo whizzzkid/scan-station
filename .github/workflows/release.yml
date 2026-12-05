@@ -17,6 +17,12 @@ env:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    # Opening/updating the release PR and labelling it needs more than the
+    # workflow default; scoped to this job only.
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
