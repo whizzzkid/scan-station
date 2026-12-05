@@ -98,6 +98,7 @@ Quick checklist:
 - **Secrets:** `${ENV_VAR}` in TOML, resolved at config load time; redacted in `Debug`. Never hardcoded.
 - **Errors:** `thiserror` for `ScanStationError`. Never `unwrap()` or `expect()` in library/production code.
 - **Async:** All backend uploads dispatched in parallel via `tokio::task::JoinSet`.
+- **Fallback:** `[[fallback_backends]]` run only after a primary backend fails its retries (`Uploader::upload_with_fallback`).
 - **Tests:** `wiremock` for HTTP backends, `tempfile` for filesystem.
 - **Size:** `default-features = false` on deps where practical. Every KB matters on SBCs.
 - **CI:** All GitHub Actions use only verified publishers (GitHub, Docker, Google). No third-party actions.

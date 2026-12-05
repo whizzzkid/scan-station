@@ -63,6 +63,31 @@ pub trait Backend: Send + Sync {
 /// Orchestrates uploads to multiple backends in parallel.
 pub struct Uploader {
     backends: Vec<Arc<dyn Backend>>,
+    fallbacks: Vec<Arc<dyn Backend>>,
+}
+
+/// Outcome of [`Uploader::upload_with_fallback`].
+#[derive(Debug)]
+pub struct UploadReport {
+    /// Results of the primary backends.
+    pub primary: Vec<UploadResult>,
+    /// Results of the fallback backends. Empty unless a primary backend failed.
+    pub fallback: Vec<UploadResult>,
+}
+
+impl UploadReport {
+    /// `true` when every primary backend succeeded.
+    #[must_use]
+    pub fn primary_ok(&self) -> bool {
+        self.primary.iter().all(|r| r.success)
+    }
+
+    /// `true` when the scan is safely stored: all primaries succeeded, or at
+    /// least one fallback backend accepted the file after a primary failed.
+    #[must_use]
+    pub fn is_stored(&self) -> bool {
+        self.primary_ok() || self.fallback.iter().any(|r| r.success)
+    }
 }
 
 impl std::fmt::Debug for Uploader {
@@ -70,6 +95,10 @@ impl std::fmt::Debug for Uploader {
         let names: Vec<&str> = self.backends.iter().map(|b| b.name()).collect();
         f.debug_struct("Uploader")
             .field("backends", &names)
+            .field(
+                "fallbacks",
+                &self.fallbacks.iter().map(|b| b.name()).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -82,11 +111,29 @@ impl Uploader {
     /// Returns [`ScanStationError::Config`] if any backend configuration is invalid
     /// or its HTTP client / credentials cannot be initialized.
     pub fn from_config(configs: &[BackendConfig]) -> Result<Self> {
-        let mut backends: Vec<Arc<dyn Backend>> = Vec::with_capacity(configs.len());
-        for config in configs {
-            backends.push(create_backend(config)?);
-        }
-        Ok(Self { backends })
+        Self::from_configs(configs, &[])
+    }
+
+    /// Construct an [`Uploader`] from primary and fallback backend configurations.
+    ///
+    /// Fallback backends only receive the file when at least one primary
+    /// backend fails (after its retries are exhausted).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanStationError::Config`] if any backend configuration is invalid
+    /// or its HTTP client / credentials cannot be initialized.
+    pub fn from_configs(
+        configs: &[BackendConfig],
+        fallback_configs: &[BackendConfig],
+    ) -> Result<Self> {
+        let build = |list: &[BackendConfig]| -> Result<Vec<Arc<dyn Backend>>> {
+            list.iter().map(create_backend).collect()
+        };
+        Ok(Self {
+            backends: build(configs)?,
+            fallbacks: build(fallback_configs)?,
+        })
     }
 
     /// Access the underlying backends (for validation).
@@ -95,52 +142,95 @@ impl Uploader {
         &self.backends
     }
 
+    /// Access the fallback backends (for validation).
+    #[must_use]
+    pub fn fallbacks(&self) -> &[Arc<dyn Backend>] {
+        &self.fallbacks
+    }
+
     /// Upload a file to all configured backends in parallel.
     ///
     /// Returns a result for every backend. One failure does not block others.
+    /// Fallback backends are not used; see [`Uploader::upload_with_fallback`].
     pub async fn upload_all(
         &self,
         path: &Path,
         retry_configs: &[RetryConfig],
     ) -> Vec<UploadResult> {
-        let mut set = tokio::task::JoinSet::new();
-
-        for (i, backend) in self.backends.iter().enumerate() {
-            let backend = Arc::clone(backend);
-            let path = path.to_owned();
-            let retry = retry_configs.get(i).cloned().unwrap_or_default();
-
-            set.spawn(async move {
-                let start = Instant::now();
-                let result = retry_upload(&*backend, &path, &retry).await;
-                let duration = start.elapsed();
-
-                UploadResult {
-                    backend_name: backend.name().to_owned(),
-                    success: result.is_ok(),
-                    message: match &result {
-                        Ok(()) => "ok".into(),
-                        Err(e) => e.to_string(),
-                    },
-                    duration,
-                }
-            });
-        }
-
-        let mut results = Vec::new();
-        while let Some(join_result) = set.join_next().await {
-            match join_result {
-                Ok(upload_result) => results.push(upload_result),
-                Err(e) => results.push(UploadResult {
-                    backend_name: "unknown".into(),
-                    success: false,
-                    message: format!("task panicked: {e}"),
-                    duration: Duration::ZERO,
-                }),
-            }
-        }
-        results
+        dispatch(&self.backends, path, retry_configs).await
     }
+
+    /// Upload to all primary backends in parallel; if any of them fails, also
+    /// upload to every fallback backend so the scan is never lost.
+    pub async fn upload_with_fallback(
+        &self,
+        path: &Path,
+        retry_configs: &[RetryConfig],
+        fallback_retry_configs: &[RetryConfig],
+    ) -> UploadReport {
+        let primary = dispatch(&self.backends, path, retry_configs).await;
+        let fallback = if primary.iter().any(|r| !r.success) && !self.fallbacks.is_empty() {
+            let failed: Vec<&str> = primary
+                .iter()
+                .filter(|r| !r.success)
+                .map(|r| r.backend_name.as_str())
+                .collect();
+            tracing::warn!(
+                failed = %failed.join(", "),
+                fallbacks = self.fallbacks.len(),
+                "primary backend(s) failed; uploading to fallback backend(s)"
+            );
+            dispatch(&self.fallbacks, path, fallback_retry_configs).await
+        } else {
+            Vec::new()
+        };
+        UploadReport { primary, fallback }
+    }
+}
+
+/// Upload `path` to every backend in parallel, applying per-backend retries.
+async fn dispatch(
+    backends: &[Arc<dyn Backend>],
+    path: &Path,
+    retry_configs: &[RetryConfig],
+) -> Vec<UploadResult> {
+    let mut set = tokio::task::JoinSet::new();
+
+    for (i, backend) in backends.iter().enumerate() {
+        let backend = Arc::clone(backend);
+        let path = path.to_owned();
+        let retry = retry_configs.get(i).cloned().unwrap_or_default();
+
+        set.spawn(async move {
+            let start = Instant::now();
+            let result = retry_upload(&*backend, &path, &retry).await;
+            let duration = start.elapsed();
+
+            UploadResult {
+                backend_name: backend.name().to_owned(),
+                success: result.is_ok(),
+                message: match &result {
+                    Ok(()) => "ok".into(),
+                    Err(e) => e.to_string(),
+                },
+                duration,
+            }
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(join_result) = set.join_next().await {
+        match join_result {
+            Ok(upload_result) => results.push(upload_result),
+            Err(e) => results.push(UploadResult {
+                backend_name: "unknown".into(),
+                success: false,
+                message: format!("task panicked: {e}"),
+                duration: Duration::ZERO,
+            }),
+        }
+    }
+    results
 }
 
 /// Retry an upload with the given configuration.
@@ -259,6 +349,7 @@ mod tests {
                     call_count: Arc::clone(&count_b),
                 }),
             ],
+            fallbacks: vec![],
         };
 
         let retries = vec![RetryConfig::default(); 2];
@@ -288,6 +379,7 @@ mod tests {
                     call_count: Arc::clone(&count_fail),
                 }),
             ],
+            fallbacks: vec![],
         };
 
         let retries = vec![RetryConfig::default(); 2];
@@ -310,6 +402,7 @@ mod tests {
                 should_fail: true,
                 call_count: Arc::clone(&count),
             })],
+            fallbacks: vec![],
         };
 
         let retries = vec![RetryConfig {
@@ -325,8 +418,98 @@ mod tests {
 
     #[tokio::test]
     async fn empty_backends_returns_empty() {
-        let uploader = Uploader { backends: vec![] };
+        let uploader = Uploader {
+            backends: vec![],
+            fallbacks: vec![],
+        };
         let results = uploader.upload_all(Path::new("/fake.pdf"), &[]).await;
         assert!(results.is_empty());
+    }
+
+    fn mock(name: &str, should_fail: bool) -> (Arc<dyn Backend>, Arc<AtomicU32>) {
+        let count = Arc::new(AtomicU32::new(0));
+        let backend: Arc<dyn Backend> = Arc::new(MockBackend {
+            name: name.into(),
+            should_fail,
+            call_count: Arc::clone(&count),
+        });
+        (backend, count)
+    }
+
+    fn no_retry() -> Vec<RetryConfig> {
+        vec![RetryConfig {
+            max_retries: 0,
+            retry_delay_ms: 1,
+        }]
+    }
+
+    #[tokio::test]
+    async fn fallback_skipped_when_primary_succeeds() {
+        let (primary, _) = mock("primary", false);
+        let (fallback, fb_count) = mock("fallback", false);
+        let uploader = Uploader {
+            backends: vec![primary],
+            fallbacks: vec![fallback],
+        };
+
+        let report = uploader
+            .upload_with_fallback(Path::new("/fake.pdf"), &no_retry(), &no_retry())
+            .await;
+
+        assert!(report.primary_ok());
+        assert!(report.is_stored());
+        assert!(report.fallback.is_empty());
+        assert_eq!(fb_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_used_when_primary_fails() {
+        let (primary, _) = mock("primary", true);
+        let (fallback, fb_count) = mock("fallback", false);
+        let uploader = Uploader {
+            backends: vec![primary],
+            fallbacks: vec![fallback],
+        };
+
+        let report = uploader
+            .upload_with_fallback(Path::new("/fake.pdf"), &no_retry(), &no_retry())
+            .await;
+
+        assert!(!report.primary_ok());
+        assert!(report.is_stored(), "fallback should keep the scan");
+        assert_eq!(report.fallback.len(), 1);
+        assert_eq!(fb_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn not_stored_when_primary_and_fallback_fail() {
+        let (primary, _) = mock("primary", true);
+        let (fallback, _) = mock("fallback", true);
+        let uploader = Uploader {
+            backends: vec![primary],
+            fallbacks: vec![fallback],
+        };
+
+        let report = uploader
+            .upload_with_fallback(Path::new("/fake.pdf"), &no_retry(), &no_retry())
+            .await;
+
+        assert!(!report.is_stored());
+    }
+
+    #[tokio::test]
+    async fn no_fallbacks_configured_reports_primary_failure() {
+        let (primary, _) = mock("primary", true);
+        let uploader = Uploader {
+            backends: vec![primary],
+            fallbacks: vec![],
+        };
+
+        let report = uploader
+            .upload_with_fallback(Path::new("/fake.pdf"), &no_retry(), &[])
+            .await;
+
+        assert!(!report.is_stored());
+        assert!(report.fallback.is_empty());
     }
 }

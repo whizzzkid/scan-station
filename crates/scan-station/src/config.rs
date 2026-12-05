@@ -11,6 +11,11 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
+
+    /// Backends used only when at least one entry in `backends` fails after
+    /// its retries are exhausted (`[[fallback_backends]]` in TOML).
+    #[serde(default)]
+    pub fallback_backends: Vec<BackendConfig>,
 }
 
 /// Configuration for the scan operation.
@@ -77,7 +82,7 @@ fn default_tmp_dir() -> PathBuf {
 /// Per-backend retry configuration.
 #[derive(Debug, Deserialize, Clone)]
 pub struct RetryConfig {
-    #[serde(default)]
+    #[serde(default = "default_max_retries")]
     pub max_retries: u32,
 
     #[serde(default = "default_retry_delay_ms")]
@@ -87,14 +92,18 @@ pub struct RetryConfig {
 impl Default for RetryConfig {
     fn default() -> Self {
         Self {
-            max_retries: 0,
-            retry_delay_ms: 1000,
+            max_retries: default_max_retries(),
+            retry_delay_ms: default_retry_delay_ms(),
         }
     }
 }
 
+fn default_max_retries() -> u32 {
+    2
+}
+
 fn default_retry_delay_ms() -> u64 {
-    1000
+    2000
 }
 
 /// Discriminated union of backend configurations.
@@ -430,6 +439,7 @@ fn load_from_env() -> Result<AppConfig> {
             path: PathBuf::from("/scans"),
             retry: RetryConfig::default(),
         })],
+        fallback_backends: Vec::new(),
     };
 
     apply_env_overrides(&mut config)?;
@@ -534,7 +544,8 @@ path = "/scans"
         match &config.backends[0] {
             BackendConfig::Filesystem(fs) => {
                 assert_eq!(fs.path, PathBuf::from("/scans"));
-                assert_eq!(fs.retry.max_retries, 0);
+                assert_eq!(fs.retry.max_retries, 2);
+                assert_eq!(fs.retry.retry_delay_ms, 2000);
             }
             #[allow(unreachable_patterns)]
             _ => panic!("expected filesystem backend"),
@@ -560,6 +571,35 @@ retry_delay_ms = 2000
             #[allow(unreachable_patterns)]
             _ => panic!("expected filesystem backend"),
         }
+    }
+
+    #[test]
+    fn fallback_backends_parse_separately() {
+        let config = load_from_str(
+            r#"
+[[backends]]
+type = "filesystem"
+path = "/scans"
+
+[[fallback_backends]]
+type = "filesystem"
+path = "/scans/failed"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.backends.len(), 1);
+        assert_eq!(config.fallback_backends.len(), 1);
+        match &config.fallback_backends[0] {
+            BackendConfig::Filesystem(fs) => assert_eq!(fs.path, PathBuf::from("/scans/failed")),
+            #[allow(unreachable_patterns)]
+            other => panic!("expected filesystem fallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fallback_backends_default_to_empty() {
+        let config = load_from_str("").unwrap();
+        assert!(config.fallback_backends.is_empty());
     }
 
     #[test]

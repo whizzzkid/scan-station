@@ -32,6 +32,15 @@ impl super::Backend for FilesystemBackend {
             .file_name()
             .ok_or_else(|| ScanStationError::Scan("source path has no filename".into()))?;
 
+        // Create the target directory on demand so a fresh fallback directory
+        // (e.g. /scans/failed) works without manual setup.
+        tokio::fs::create_dir_all(&self.path)
+            .await
+            .map_err(|e| ScanStationError::Upload {
+                backend: "filesystem".into(),
+                source: format!("create {}: {e}", self.path.display()).into(),
+            })?;
+
         let dest = self.path.join(filename);
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_dest = self.path.join(format!(
@@ -121,17 +130,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_fails_if_dir_missing() {
+    async fn upload_creates_missing_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("fresh").join("failed");
         let backend = FilesystemBackend::new(&FilesystemConfig {
-            path: PathBuf::from("/nonexistent/path/that/should/fail"),
+            path: target.clone(),
             retry: RetryConfig::default(),
         });
 
-        let src_dir = tempfile::tempdir().unwrap();
-        let src = src_dir.path().join("test.pdf");
+        let src = tmp.path().join("test.pdf");
         tokio::fs::write(&src, b"data").await.unwrap();
 
-        let result = backend.upload(&src).await;
-        assert!(result.is_err());
+        backend.upload(&src).await.unwrap();
+        assert_eq!(std::fs::read(target.join("test.pdf")).unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn upload_fails_if_dir_cannot_be_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let backend = FilesystemBackend::new(&FilesystemConfig {
+            path: blocker.join("sub"),
+            retry: RetryConfig::default(),
+        });
+
+        let src = tmp.path().join("test.pdf");
+        tokio::fs::write(&src, b"data").await.unwrap();
+
+        assert!(backend.upload(&src).await.is_err());
     }
 }

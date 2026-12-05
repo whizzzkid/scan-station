@@ -109,9 +109,34 @@ Every backend supports optional retry configuration:
 
 ```toml
 [backends.retry]
-max_retries = 3          # default: 0 (no retries)
-retry_delay_ms = 2000    # default: 1000
+max_retries = 3          # default: 2 (set 0 to disable retries)
+retry_delay_ms = 2000    # default: 2000
 ```
+
+### Error handling and fallback backends
+
+1. Each backend retries failed uploads (`max_retries` extra attempts, `retry_delay_ms` apart).
+2. Backends are independent: one backend failing never blocks the others.
+3. Backends listed under `[[fallback_backends]]` (same syntax as `[[backends]]`) receive the PDF **only when at
+   least one primary backend still failed after its retries**. If a fallback accepts the file, the scan is
+   treated as saved (a warning is logged) and the temporary PDF is removed.
+4. If no fallback accepted the file (or none is configured), the PDF is kept in `tmp_dir` and the log prints the
+   `scan-station upload <path>` command to re-send it.
+
+```toml
+[[backends]]
+type = "papra"
+api_url = "https://papra.example.com"
+api_key = "${PAPRA_API_KEY}"
+organization_id = "org-12345"
+
+# Only used when Papra fails. The directory is created on demand.
+[[fallback_backends]]
+type = "filesystem"
+path = "/scans/failed"
+```
+
+`scan-station validate` checks both primary and fallback backends.
 
 <details>
 <summary><strong>Filesystem</strong> — local directory (default)</summary>
@@ -154,7 +179,10 @@ retry_delay_ms = 2000
 | `api_url` | yes | Papra instance URL |
 | `api_key` | yes | API key (use `${ENV_VAR}` for secrets) |
 | `organization_id` | yes | Organization to upload into |
-| `ocr_language` | no | OCR language (e.g., `eng`, `deu`, `fra`) |
+| `ocr_language` | no | **Ignored** — Papra's upload API has no per-upload OCR option. Set `DOCUMENTS_OCR_LANGUAGES` on the Papra server |
+
+Papra de-duplicates by SHA-256: if the identical file already exists (HTTP 409 `document.already_exists`), the
+upload is treated as successful.
 
 Docker Compose environment:
 

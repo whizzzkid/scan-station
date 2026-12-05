@@ -16,7 +16,8 @@ Scanned PDFs appear in `./scans/`.
 
 1. Copy the env template: `cp .env.example .env`
 2. Edit `.env` with your API keys
-3. Edit `config.toml` — uncomment the backends you want
+3. Edit `config.toml` — uncomment the backends you want (and optionally a `[[fallback_backends]]` entry, used only when
+   a backend fails after its retries)
 4. Run:
 
 ```sh

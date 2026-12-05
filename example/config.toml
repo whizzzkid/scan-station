@@ -18,7 +18,8 @@ file_prefix = "scan"
 # All enabled backends receive the scanned PDF in parallel.
 # Remove or comment out a block to disable that backend.
 
-# Local filesystem (always recommended as a fallback)
+# Local filesystem (a good always-on local copy; see [[fallback_backends]] below
+# to use a directory only when another backend fails)
 [[backends]]
 type = "filesystem"
 path = "/scans"
@@ -32,7 +33,7 @@ path = "/scans"
 # api_url = "https://papra.example.com"
 # api_key = "${PAPRA_API_KEY}"
 # organization_id = "org-12345"
-# ocr_language = "eng"
+# ocr_language = "eng"   # ignored by Papra; configure DOCUMENTS_OCR_LANGUAGES on the server
 #
 #   [backends.retry]
 #   max_retries = 3
@@ -85,3 +86,11 @@ path = "/scans"
 #   [backends.retry]
 #   max_retries = 3
 #   retry_delay_ms = 5000
+
+# ── Fallback ──────────────────────────────────────────────
+# Used only when a [[backends]] entry still fails after its retries
+# (default: 2 retries, 2s apart). Same syntax as [[backends]].
+#
+# [[fallback_backends]]
+# type = "filesystem"
+# path = "/scans/failed"
