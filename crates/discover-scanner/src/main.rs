@@ -6,9 +6,17 @@ use std::process::{Command, ExitCode};
 #[command(name = "discover-scanner")]
 #[command(about = "Detect USB scanner and write SANE/scanbd device config")]
 struct Cli {
-    /// Scanner vendor name to search for in `lsusb` output (overrides `SCAN_VENDOR` and config file)
+    /// SANE backend name, e.g. `fujitsu`, `canon_dr`, `epsonds` (overrides `SCAN_VENDOR`
+    /// and config file). Names the `<vendor>.conf` files and, unless `--usb-match` is
+    /// set, is also searched for in `lsusb` descriptions.
     #[arg(long)]
     vendor: Option<String>,
+
+    /// How to find the scanner in `lsusb` when the SANE backend name does not appear in
+    /// its description: a description substring (`"Canon Electronics"`) or a USB ID
+    /// (`1083` or `1083:1660`). Overrides `SCAN_USB_MATCH` and `[scan] usb_match`.
+    #[arg(long)]
+    usb_match: Option<String>,
 
     /// Optional `scan-station` TOML config file used to read `[scan] vendor`
     #[arg(long, default_value = "/etc/scan-station/config.toml")]
@@ -51,8 +59,8 @@ fn validate_vendor(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-/// Extract `[scan] vendor = "..."` from a TOML file without pulling heavy dependencies.
-fn read_vendor_from_toml(contents: &str) -> Option<String> {
+/// Extract `[scan] <key> = "..."` from a TOML file without pulling heavy dependencies.
+fn read_scan_key_from_toml(contents: &str, wanted: &str) -> Option<String> {
     let mut in_scan_section = false;
 
     for raw_line in contents.lines() {
@@ -71,7 +79,7 @@ fn read_vendor_from_toml(contents: &str) -> Option<String> {
         let Some((key, rest)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() != "vendor" {
+        if key.trim() != wanted {
             continue;
         }
         let val = rest.trim();
@@ -103,11 +111,66 @@ fn resolve_vendor(
     if config_path.exists() {
         let contents = std::fs::read_to_string(config_path)
             .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
-        if let Some(v) = read_vendor_from_toml(&contents) {
+        if let Some(v) = read_scan_key_from_toml(&contents, "vendor") {
             return validate_vendor(&v);
         }
     }
     validate_vendor("fujitsu")
+}
+
+/// How a scanner is located in `lsusb` output.
+#[derive(Debug, PartialEq, Eq)]
+enum UsbMatch {
+    /// Case-insensitive substring of the device description.
+    Description(String),
+    /// Exact vendor ID, optionally with product ID (lowercase hex).
+    Id { vid: String, pid: Option<String> },
+}
+
+/// Parse a `--usb-match` value: `vvvv`, `vvvv:pppp`, or a description substring.
+fn parse_usb_match(raw: &str) -> Result<UsbMatch, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("usb match must not be empty".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (vid, pid) = match lower.split_once(':') {
+        Some((v, p)) => (v, Some(p)),
+        None => (lower.as_str(), None),
+    };
+    if is_hex4(vid) && pid.is_none_or(is_hex4) {
+        return Ok(UsbMatch::Id {
+            vid: vid.to_owned(),
+            pid: pid.map(str::to_owned),
+        });
+    }
+    if lower.contains(':') {
+        return Err(format!(
+            "invalid usb match '{trimmed}': expected vvvv, vvvv:pppp, or a description substring"
+        ));
+    }
+    Ok(UsbMatch::Description(lower))
+}
+
+/// Resolve the `lsusb` matcher: `--usb-match` -> `SCAN_USB_MATCH` ->
+/// `[scan] usb_match` in TOML -> the SANE backend name as a description substring.
+fn resolve_usb_match(
+    cli_match: Option<&str>,
+    env_match: Option<&str>,
+    config_path: &Path,
+    vendor: &str,
+) -> Result<UsbMatch, String> {
+    if let Some(v) = cli_match.or(env_match) {
+        return parse_usb_match(v);
+    }
+    if config_path.exists() {
+        let contents = std::fs::read_to_string(config_path)
+            .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
+        if let Some(v) = read_scan_key_from_toml(&contents, "usb_match") {
+            return parse_usb_match(&v);
+        }
+    }
+    Ok(UsbMatch::Description(vendor.to_owned()))
 }
 
 fn is_hex4(s: &str) -> bool {
@@ -117,25 +180,34 @@ fn is_hex4(s: &str) -> bool {
 /// Parse `lsusb` output to find a device whose description matches `vendor`.
 ///
 /// Expected line format: `Bus 001 Device 004: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500`
+#[cfg(test)]
 fn find_device(lsusb_output: &str, vendor: &str) -> Option<UsbDevice> {
     let vendor_lower = validate_vendor(vendor).ok()?;
+    find_matching_device(lsusb_output, &UsbMatch::Description(vendor_lower))
+}
 
+/// Parse `lsusb` output to find the first device satisfying `matcher`.
+fn find_matching_device(lsusb_output: &str, matcher: &UsbMatch) -> Option<UsbDevice> {
     lsusb_output.lines().find_map(|line| {
         let after_id = line.split_once("ID ")?.1.trim_start();
         let mut parts = after_id.splitn(2, char::is_whitespace);
         let id = parts.next()?;
         let description = parts.next().unwrap_or("").trim();
-        if !description.to_ascii_lowercase().contains(&vendor_lower) {
-            return None;
-        }
         let (vid, pid) = id.split_once(':')?;
         if !is_hex4(vid) || !is_hex4(pid) {
             return None;
         }
-        Some(UsbDevice {
+        let device = UsbDevice {
             vid: vid.to_ascii_lowercase(),
             pid: pid.to_ascii_lowercase(),
-        })
+        };
+        let is_match = match matcher {
+            UsbMatch::Description(needle) => description.to_ascii_lowercase().contains(needle),
+            UsbMatch::Id { vid, pid } => {
+                device.vid == *vid && pid.as_ref().is_none_or(|p| device.pid == *p)
+            }
+        };
+        is_match.then_some(device)
     })
 }
 
@@ -171,6 +243,13 @@ fn write_device_configs(
 fn run(cli: &Cli) -> Result<(), String> {
     let env_vendor = std::env::var("SCAN_VENDOR").ok();
     let vendor = resolve_vendor(cli.vendor.as_deref(), env_vendor.as_deref(), &cli.config)?;
+    let env_match = std::env::var("SCAN_USB_MATCH").ok();
+    let matcher = resolve_usb_match(
+        cli.usb_match.as_deref(),
+        env_match.as_deref(),
+        &cli.config,
+        &vendor,
+    )?;
 
     let output = Command::new("lsusb")
         .output()
@@ -182,8 +261,12 @@ fn run(cli: &Cli) -> Result<(), String> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let device = find_device(&stdout, &vendor)
-        .ok_or_else(|| format!("{vendor} scanner not found in lsusb output"))?;
+    let device = find_matching_device(&stdout, &matcher).ok_or_else(|| {
+        format!(
+            "{vendor} scanner not found in lsusb output (matcher: {matcher:?}); if the SANE \
+             backend name is not in the device description, set SCAN_USB_MATCH"
+        )
+    })?;
 
     eprintln!(
         "{vendor} scanner found: usb 0x{} 0x{}",
@@ -355,6 +438,102 @@ Bus 001 Device 003: ID cccc:dddd Fujitsu Second";
                 .unwrap()
                 .file_type()
                 .is_symlink()
+        );
+    }
+
+    const NON_FUJITSU_LSUSB: &str = "\
+Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub
+Bus 001 Device 005: ID 1083:1660 Canon Electronics, Inc. DR-C225
+Bus 001 Device 006: ID 04b8:0150 Seiko Epson Corp. ES-400";
+
+    #[test]
+    fn sane_backend_name_alone_misses_differently_described_scanner() {
+        assert_eq!(find_device(NON_FUJITSU_LSUSB, "canon_dr"), None);
+    }
+
+    #[test]
+    fn usb_match_by_description_finds_scanner() {
+        let matcher = parse_usb_match("Canon Electronics").unwrap();
+        let device = find_matching_device(NON_FUJITSU_LSUSB, &matcher).unwrap();
+        assert_eq!(
+            device,
+            UsbDevice {
+                vid: "1083".into(),
+                pid: "1660".into()
+            }
+        );
+    }
+
+    #[test]
+    fn usb_match_by_vid_and_pid_finds_scanner() {
+        let by_vid = parse_usb_match("04B8").unwrap();
+        assert_eq!(
+            by_vid,
+            UsbMatch::Id {
+                vid: "04b8".into(),
+                pid: None
+            }
+        );
+        assert_eq!(
+            find_matching_device(NON_FUJITSU_LSUSB, &by_vid)
+                .unwrap()
+                .pid,
+            "0150"
+        );
+
+        let by_vid_pid = parse_usb_match("1083:1660").unwrap();
+        assert_eq!(
+            find_matching_device(NON_FUJITSU_LSUSB, &by_vid_pid)
+                .unwrap()
+                .vid,
+            "1083"
+        );
+
+        let wrong_pid = parse_usb_match("1083:ffff").unwrap();
+        assert_eq!(find_matching_device(NON_FUJITSU_LSUSB, &wrong_pid), None);
+    }
+
+    #[test]
+    fn usb_match_rejects_malformed_ids_and_empty() {
+        assert!(parse_usb_match("").is_err());
+        assert!(parse_usb_match("1083:16").is_err());
+        assert!(parse_usb_match("zz:zz").is_err());
+    }
+
+    #[test]
+    fn resolve_usb_match_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[scan]\nvendor = \"canon_dr\"\nusb_match = \"1083\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_usb_match(Some("04b8"), Some("abcd"), &cfg, "canon_dr").unwrap(),
+            UsbMatch::Id {
+                vid: "04b8".into(),
+                pid: None
+            }
+        );
+        assert_eq!(
+            resolve_usb_match(None, Some("abcd"), &cfg, "canon_dr").unwrap(),
+            UsbMatch::Id {
+                vid: "abcd".into(),
+                pid: None
+            }
+        );
+        assert_eq!(
+            resolve_usb_match(None, None, &cfg, "canon_dr").unwrap(),
+            UsbMatch::Id {
+                vid: "1083".into(),
+                pid: None
+            }
+        );
+        assert_eq!(
+            resolve_usb_match(None, None, &dir.path().join("missing.toml"), "fujitsu").unwrap(),
+            UsbMatch::Description("fujitsu".into())
         );
     }
 }

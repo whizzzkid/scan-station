@@ -132,6 +132,17 @@ pub struct RetryConfig {
     pub retry_delay_ms: u64,
 }
 
+impl RetryConfig {
+    /// No retries, for backends whose upload is not idempotent.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            max_retries: 0,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for RetryConfig {
     fn default() -> Self {
         Self {
@@ -320,7 +331,10 @@ pub struct GoogleDriveConfig {
     pub credentials_file: PathBuf,
     pub folder_id: String,
 
-    #[serde(default)]
+    /// Defaults to no retries: Drive's multipart POST has no idempotency key, so
+    /// retrying after a lost response (e.g. a timeout once Drive stored the file)
+    /// creates a duplicate. Opt in explicitly if duplicates are acceptable.
+    #[serde(default = "RetryConfig::none")]
     pub retry: RetryConfig,
 }
 

@@ -9,7 +9,10 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart";
+// Service accounts have no My Drive quota, so the target folder must live in a
+// Shared Drive; Drive 404s Shared Drive parents unless `supportsAllDrives=true`.
+const UPLOAD_URL: &str =
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true";
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 
 #[derive(Debug)]
@@ -37,10 +40,19 @@ impl std::fmt::Debug for ServiceAccountCredentials {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedToken {
     access_token: String,
     expires_at: std::time::Instant,
+}
+
+impl std::fmt::Debug for CachedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedToken")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -370,6 +382,35 @@ MzNWr32+26tzuBU9vojCLms=";
             "body: {body}"
         );
         assert!(body.contains("%PDF-1.4 mock content"), "body: {body}");
+    }
+
+    #[test]
+    fn debug_redacts_cached_access_token() {
+        let token = CachedToken {
+            access_token: "ya29.SECRET_TOKEN".into(),
+            expires_at: std::time::Instant::now(),
+        };
+        let rendered = format!("{token:?}");
+        assert!(!rendered.contains("SECRET_TOKEN"), "got: {rendered}");
+        assert!(rendered.contains("[REDACTED]"), "got: {rendered}");
+    }
+
+    #[test]
+    fn upload_url_supports_shared_drives() {
+        assert!(UPLOAD_URL.contains("supportsAllDrives=true"));
+    }
+
+    #[test]
+    fn retries_default_to_none_for_drive() {
+        let config = crate::config::load_from_str(
+            "[[backends]]\ntype = \"google_drive\"\ncredentials_file = \"/x.json\"\nfolder_id = \"f\"\n",
+        )
+        .unwrap();
+        match &config.backends[0] {
+            crate::config::BackendConfig::GoogleDrive(gd) => assert_eq!(gd.retry.max_retries, 0),
+            #[allow(unreachable_patterns)]
+            _ => panic!("expected google_drive backend"),
+        }
     }
 
     #[test]
