@@ -121,6 +121,8 @@ COPY --chmod=0755 conf/scanbd-trigger /etc/scanbd/scripts/scan-station
 #   SCAN_MODE         (default: Color)
 #   SCAN_FILE_PREFIX  (default: scan)
 #   SCAN_OUTPUT_DIR   (default: /scans)
+#   SCAN_ROTATE       (default: 180; 0, 90, 180, or 270)
+#   SCAN_PAGE_ORDER   (default: reverse; normal or reverse)
 #
 # For backend-specific secrets (used in TOML config):
 #   PAPRA_API_KEY, PAPERLESS_TOKEN, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY

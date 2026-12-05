@@ -35,6 +35,8 @@ services:
       - SCAN_DPI
       - SCAN_MODE
       - SCAN_FILE_PREFIX
+      - SCAN_ROTATE
+      - SCAN_PAGE_ORDER
       - SCAN_OUTPUT_DIR
 
       # Backend secrets (forwarded only when set in .env / shell):

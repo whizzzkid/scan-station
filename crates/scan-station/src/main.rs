@@ -256,7 +256,9 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scan_station::config::{BackendConfig, FilesystemConfig, RetryConfig, ScanConfig};
+    use scan_station::config::{
+        BackendConfig, FilesystemConfig, PageOrder, RetryConfig, ScanConfig,
+    };
     use std::path::PathBuf;
 
     #[tokio::test]
@@ -310,6 +312,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(mock_scanner_exec)]
     async fn scan_falls_back_when_primary_backend_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let script = write_mock_scanner(tmp.path()).await;
@@ -320,6 +323,9 @@ mod tests {
             scan: ScanConfig {
                 scan_program: script.to_string_lossy().into_owned(),
                 tmp_dir: tmp_scans.clone(),
+                // The mock emits a stub PDF; orientation is covered in scan.rs.
+                rotate: 0,
+                page_order: PageOrder::Normal,
                 ..ScanConfig::default()
             },
             backends: vec![BackendConfig::Filesystem(FilesystemConfig {
@@ -350,6 +356,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(mock_scanner_exec)]
     async fn scan_preserves_temp_pdf_when_upload_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let script = write_mock_scanner(tmp.path()).await;
@@ -359,6 +366,9 @@ mod tests {
             scan: ScanConfig {
                 scan_program: script.to_string_lossy().into_owned(),
                 tmp_dir: tmp_scans.clone(),
+                // The mock emits a stub PDF; orientation is covered in scan.rs.
+                rotate: 0,
+                page_order: PageOrder::Normal,
                 ..ScanConfig::default()
             },
             backends: vec![BackendConfig::Filesystem(FilesystemConfig {

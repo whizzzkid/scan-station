@@ -133,7 +133,7 @@ jobs:
           while [ $# -gt 0 ]; do
             if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
           done
-          printf "%%PDF-1.4\nmock\n" > "$out"
+          printf "%%!PS\nshowpage\nshowpage\n" | ps2pdf - "$out"
           EOF
               chmod +x /tmp/mockbin/mock-scan
               echo "export SCAN_PROGRAM=/tmp/mockbin/mock-scan" >> /run/scan-station.env
@@ -146,6 +146,8 @@ jobs:
                 SCANBD_ACTION=scan \
                 /etc/scanbd/scripts/scan-station
               ls /scans/invoice-*.pdf
+              # Default orientation: every page rotated 180 by the reorient step.
+              test "$(grep -ac "/Rotate 180" /scans/invoice-*.pdf)" -ge 2
             '
 
           echo "=== Check binary sizes ==="
