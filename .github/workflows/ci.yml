@@ -82,16 +82,21 @@ jobs:
           push: false
           load: true
           tags: scan-station:test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Same scope as the amd64 test-image/release builds so each warms the others.
+          cache-from: type=gha,scope=image-amd64
+          cache-to: type=gha,mode=max,scope=image-amd64
 
       - name: Verify binaries and runtime pipeline
         run: |
+          # Assert real help text: a stale placeholder `fn main() {}` binary
+          # also exits 0 on --help, so exit status alone proves nothing.
           echo "=== scan-station --help ==="
-          docker run --rm scan-station:test scan-station --help
+          docker run --rm scan-station:test scan-station --help | tee /tmp/scan-station-help
+          grep -q '^Headless scanning server' /tmp/scan-station-help
 
           echo "=== discover-scanner --help ==="
-          docker run --rm scan-station:test discover-scanner --help
+          docker run --rm scan-station:test discover-scanner --help | tee /tmp/discover-scanner-help
+          grep -q '^Detect USB scanner' /tmp/discover-scanner-help
 
           echo "=== scan-station validate (no config, defaults) ==="
           docker run --rm scan-station:test scan-station validate

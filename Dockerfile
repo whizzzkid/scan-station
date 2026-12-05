@@ -1,14 +1,28 @@
-# Stage 1: Build Rust binaries
+# Stage 1: Build Rust binaries. Keep dependency compilation in its own layer so
+# application source changes can reuse all compiled third-party crates.
 FROM rust:1.94.0-slim-bookworm AS builder
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+COPY crates/scan-station/Cargo.toml crates/scan-station/Cargo.toml
+COPY crates/discover-scanner/Cargo.toml crates/discover-scanner/Cargo.toml
+
+# Cargo needs target source files to resolve the workspace. Compile placeholder
+# targets first; the dependency artifacts remain cached when real sources change.
+RUN mkdir -p crates/scan-station/src crates/discover-scanner/src \
+ && printf 'fn main() {}\n' > crates/scan-station/src/main.rs \
+ && printf '\n' > crates/scan-station/src/lib.rs \
+ && printf 'fn main() {}\n' > crates/discover-scanner/src/main.rs \
+ && cargo build --locked --release -p scan-station --features all-backends -p discover-scanner
+
 COPY crates/ crates/
+# COPY keeps the checkout's mtimes, which are older than the placeholder build
+# above. Cargo fingerprints by mtime, so without this touch it treats the real
+# sources as unchanged and ships the empty placeholder binaries.
+RUN find crates -name '*.rs' -exec touch {} + \
+ && cargo build --locked --release -p scan-station --features all-backends -p discover-scanner
 
-RUN cargo build --release -p scan-station --features all-backends \
- && cargo build --release -p discover-scanner
-
-# Stage 2: Minimal runtime image
+# Stage 2: Runtime image
 FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.description="Headless scanner-button-to-PDF server for SBCs with Papra / Paperless-NGX / S3 / Google Drive / local folder uploads."
@@ -48,9 +62,11 @@ RUN apt-get update && \
       units \
       usbutils \
       util-linux && \
-    # Pinned to specific commit for reproducible builds
-    git clone https://github.com/rocketraman/sane-scan-pdf.git /app/sane-scan-pdf && \
-    cd /app/sane-scan-pdf && git checkout 019e95cb64bb31c60e6bf48c97b2f9f5728405ab && cd /app && \
+    # Fetch only the pinned commit instead of cloning the full repository history.
+    git init /app/sane-scan-pdf && \
+    git -C /app/sane-scan-pdf remote add origin https://github.com/rocketraman/sane-scan-pdf.git && \
+    git -C /app/sane-scan-pdf fetch --depth 1 origin 019e95cb64bb31c60e6bf48c97b2f9f5728405ab && \
+    git -C /app/sane-scan-pdf checkout --detach FETCH_HEAD && \
     # Extract just scanadf from 'sane' package (avoid pulling GTK/GIMP/Adwaita bloat)
     cd /tmp && apt-get download sane && \
     dpkg --fsys-tarfile sane_*.deb | tar -xf - -C / ./usr/bin/scanadf && \
@@ -62,10 +78,12 @@ RUN apt-get update && \
     #   perl (~48MB): pulled by libsnmp40 -> libsane1, never executed
     #   libsnmp (~6MB): SNMP not used for local USB scanning
     #   poppler-data (~13MB): CJK CMap files not needed for scanned PDFs
-    dpkg --force-depends --purge \
+    # Braces scope `|| true` to this purge alone; unscoped, it would also
+    #   swallow a failure anywhere earlier in this && chain.
+    { dpkg --force-depends --purge \
       perl perl-modules-5.36 libperl5.36 \
       libsnmp40 libsnmp-base \
-      poppler-data 2>/dev/null || true && \
+      poppler-data 2>/dev/null || true; } && \
     # Clean up apt, docs, man pages, locale data, .git, caches
     apt-get clean && \
     rm -rf \
@@ -79,7 +97,10 @@ RUN apt-get update && \
       /app/sane-scan-pdf/.git \
       /tmp/* \
       /var/tmp/* \
-      /var/log/*
+      /var/log/* && \
+    test -x /app/sane-scan-pdf/scan && \
+    test -x /app/sane-scan-pdf/scan_perpage && \
+    test -x /usr/bin/scanadf
 
 # Copy compiled binaries from builder
 COPY --from=builder /build/target/release/scan-station /usr/local/bin/scan-station
