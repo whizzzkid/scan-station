@@ -8,9 +8,11 @@ PDF delivered to all of your document management systems in parallel.
 ## How It Works
 
 1. Press the scan button on the scanner
-2. `scanbd` detects the button press and invokes `/etc/scanbd/scripts/scan-station` (`scan-station scan`)
+2. `scanbd` detects the button press and invokes `/etc/scanbd/scripts/scan-station`
+   (`scan-station scan --background-upload`)
 3. The document is scanned to PDF via [sane-scan-pdf](https://github.com/rocketraman/sane-scan-pdf)
-4. The PDF is uploaded to all configured backends in parallel (filesystem, Papra, Paperless-NGX, S3, Google Drive)
+4. The button is free again: the PDF uploads to all configured backends in parallel (filesystem, Papra,
+   Paperless-NGX, S3, Google Drive) from a background process, so you can feed the next document right away
 
 ## Quick Start (Docker)
 
@@ -24,6 +26,7 @@ services:
     container_name: scanner
     hostname: scanner
     restart: always
+    init: true
     privileged: true
     environment:
       - TZ=America/Edmonton
@@ -380,6 +383,7 @@ retry_delay_ms = 5000
 services:
   scanner:
     image: ghcr.io/whizzzkid/scan-station:latest
+    init: true
     privileged: true
     environment:
       - TZ=America/Edmonton
@@ -406,8 +410,14 @@ scan-station --config config.toml scan --dpi 600 --mode Gray
 # Scan without uploading
 scan-station --config config.toml scan --no-upload
 
+# Return once the PDF exists; upload from a detached `upload --remove` process (what the button uses)
+scan-station --config config.toml scan --background-upload
+
 # Upload an existing file (e.g. retrying a preserved scan from /tmp/scan-station/)
 scan-station --config config.toml upload /path/to/document.pdf
+
+# Same, but delete the file once it is safely stored
+scan-station --config config.toml upload --remove /path/to/document.pdf
 
 # Validate config and test backend connectivity
 scan-station --config config.toml validate

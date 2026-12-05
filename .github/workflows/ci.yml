@@ -145,7 +145,18 @@ jobs:
                 SCANBD_DEVICE=fujitsu:libusb:001:002 \
                 SCANBD_ACTION=scan \
                 /etc/scanbd/scripts/scan-station
+              # The trigger returns once the PDF exists; the upload finishes in the background.
+              for _ in $(seq 1 30); do
+                ls /scans/invoice-*.pdf 2>/dev/null && break
+                sleep 1
+              done
               ls /scans/invoice-*.pdf
+              # upload --remove clears the temp PDF once it is stored.
+              for _ in $(seq 1 10); do
+                [ -z "$(ls -A /tmp/scan-station 2>/dev/null)" ] && break
+                sleep 1
+              done
+              test -z "$(ls -A /tmp/scan-station 2>/dev/null)"
               # Default orientation: every page rotated 180 by the reorient step.
               test "$(grep -ac "/Rotate 180" /scans/invoice-*.pdf)" -ge 2
             '

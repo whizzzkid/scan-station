@@ -6,4 +6,6 @@ if [ -r /run/scan-station.env ]; then
     . /run/scan-station.env
 fi
 
-exec /usr/local/bin/scan-station scan
+# scanbd waits for this script before it polls the button again, so only the
+# scan runs in the foreground; the upload continues in a detached process.
+exec /usr/local/bin/scan-station scan --background-upload

@@ -37,12 +37,21 @@ pub enum Command {
         /// Skip upload after scanning (just produce the PDF)
         #[arg(long)]
         no_upload: bool,
+
+        /// Return as soon as the PDF is produced and upload it from a detached
+        /// `upload --remove` process, so the scanner button is free again
+        #[arg(long, conflicts_with = "no_upload")]
+        background_upload: bool,
     },
 
     /// Upload an existing file to all configured backends
     Upload {
         /// Path to the file to upload
         file: PathBuf,
+
+        /// Delete the file once it is safely stored (kept on failure for retry)
+        #[arg(long)]
+        remove: bool,
     },
 
     /// Validate configuration and test backend connectivity

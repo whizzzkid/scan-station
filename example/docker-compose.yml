@@ -16,6 +16,9 @@ services:
     hostname: scanner
     restart: always
 
+    # Reap the detached upload processes started after each button press
+    init: true
+
     # Required: USB device access for the scanner
     privileged: true
 

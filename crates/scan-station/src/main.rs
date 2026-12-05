@@ -5,8 +5,8 @@ use cli::{Cli, Command};
 use scan_station::backends::{self, Uploader};
 use scan_station::config::{self, AppConfig};
 use scan_station::error::ScanStationError;
-use std::path::Path;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
 
 fn setup_tracing(verbosity: u8) {
     let level = match verbosity {
@@ -35,12 +35,59 @@ fn ensure_backends_configured(backends: &[config::BackendConfig]) -> Result<(), 
     Ok(())
 }
 
+/// How `scan` hands the finished PDF to the uploader.
+enum UploadMode {
+    /// Skip uploading (`--no-upload`).
+    Skip,
+    /// Upload in this process before exiting.
+    Inline,
+    /// Re-exec `scan-station upload --remove` detached and exit right away.
+    Background(BackgroundUpload),
+}
+
+/// What the detached upload process needs to load the same config.
+struct BackgroundUpload {
+    config: PathBuf,
+    verbose: u8,
+}
+
+impl BackgroundUpload {
+    fn command(&self, exe: &Path, pdf: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--config").arg(&self.config);
+        if self.verbose > 0 {
+            cmd.arg(format!("-{}", "v".repeat(usize::from(self.verbose))));
+        }
+        cmd.arg("upload").arg("--remove").arg(pdf);
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+
+    /// Start the upload without waiting for it. The child outlives this
+    /// process and is reaped by the container's init.
+    #[allow(
+        clippy::zombie_processes,
+        reason = "the upload must outlive scan-station so scanbd can return"
+    )]
+    fn spawn(&self, pdf: &Path) -> std::io::Result<u32> {
+        let exe = std::env::current_exe()?;
+        Ok(self.command(&exe, pdf).spawn()?.id())
+    }
+}
+
+/// Delete a PDF that is safely stored; failure only leaves a temp file behind.
+async fn remove_stored(path: &Path) {
+    if let Err(e) = tokio::fs::remove_file(path).await {
+        tracing::warn!(path = %path.display(), "failed to remove temp file: {e}");
+    }
+}
+
 async fn run_scan(
     app_config: &mut AppConfig,
     vendor: Option<String>,
     dpi: Option<u32>,
     mode: Option<String>,
-    no_upload: bool,
+    upload_mode: UploadMode,
 ) -> Result<(), ScanStationError> {
     if let Some(v) = vendor {
         app_config.scan.vendor = v;
@@ -54,7 +101,7 @@ async fn run_scan(
     config::validate(app_config)?;
 
     // Validate and construct upload backends before starting the physical scan
-    let uploader = if no_upload {
+    let uploader = if matches!(upload_mode, UploadMode::Skip) {
         None
     } else {
         ensure_backends_configured(&app_config.backends)?;
@@ -77,6 +124,16 @@ async fn run_scan(
         return Ok(());
     };
 
+    if let UploadMode::Background(background) = &upload_mode {
+        match background.spawn(&pdf_path) {
+            Ok(pid) => {
+                tracing::info!(pid, path = %pdf_path.display(), "upload continues in background");
+                return Ok(());
+            }
+            Err(e) => tracing::warn!("cannot start background upload, uploading inline: {e}"),
+        }
+    }
+
     tracing::info!(
         backends = uploader.backends().len(),
         names = %uploader.backends().iter().map(|b| b.name()).collect::<Vec<_>>().join(", "),
@@ -86,12 +143,7 @@ async fn run_scan(
 
     match check_results(&report) {
         Ok(()) => {
-            if let Err(e) = tokio::fs::remove_file(&pdf_path).await {
-                tracing::warn!(
-                    path = %pdf_path.display(),
-                    "failed to remove temp file: {e}"
-                );
-            }
+            remove_stored(&pdf_path).await;
             Ok(())
         }
         Err(err) => {
@@ -105,7 +157,11 @@ async fn run_scan(
     }
 }
 
-async fn run_upload(app_config: &AppConfig, file: &Path) -> Result<(), ScanStationError> {
+async fn run_upload(
+    app_config: &AppConfig,
+    file: &Path,
+    remove: bool,
+) -> Result<(), ScanStationError> {
     if !file.exists() {
         return Err(ScanStationError::FileNotFound(file.to_path_buf()));
     }
@@ -119,7 +175,20 @@ async fn run_upload(app_config: &AppConfig, file: &Path) -> Result<(), ScanStati
         "uploading to backends"
     );
     let report = upload_report(&uploader, app_config, file).await;
-    check_results(&report)
+    if let Err(err) = check_results(&report) {
+        if remove {
+            tracing::warn!(
+                path = %file.display(),
+                "keeping file after upload failure; retry with `scan-station upload --remove {}`",
+                file.display()
+            );
+        }
+        return Err(err);
+    }
+    if remove {
+        remove_stored(file).await;
+    }
+    Ok(())
 }
 
 async fn upload_report(
@@ -177,8 +246,21 @@ async fn run(cli: Cli) -> Result<(), ScanStationError> {
             dpi,
             mode,
             no_upload,
-        } => run_scan(&mut app_config, vendor, dpi, mode, no_upload).await,
-        Command::Upload { file } => run_upload(&app_config, &file).await,
+            background_upload,
+        } => {
+            let upload_mode = if no_upload {
+                UploadMode::Skip
+            } else if background_upload {
+                UploadMode::Background(BackgroundUpload {
+                    config: cli.config,
+                    verbose: cli.verbose,
+                })
+            } else {
+                UploadMode::Inline
+            };
+            run_scan(&mut app_config, vendor, dpi, mode, upload_mode).await
+        }
+        Command::Upload { file, remove } => run_upload(&app_config, &file, remove).await,
         Command::Validate => run_validate(&app_config).await,
     }
 }
@@ -272,7 +354,7 @@ mod tests {
             fallback_backends: vec![],
         };
 
-        let err = run_scan(&mut cfg, None, None, None, false)
+        let err = run_scan(&mut cfg, None, None, None, UploadMode::Inline)
             .await
             .unwrap_err();
         assert!(
@@ -338,7 +420,7 @@ mod tests {
             })],
         };
 
-        run_scan(&mut cfg, None, None, None, false)
+        run_scan(&mut cfg, None, None, None, UploadMode::Inline)
             .await
             .expect("fallback backend should keep the scan");
 
@@ -378,7 +460,7 @@ mod tests {
             fallback_backends: vec![],
         };
 
-        let err = run_scan(&mut cfg, None, None, None, false)
+        let err = run_scan(&mut cfg, None, None, None, UploadMode::Inline)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("backends failed"), "got: {err}");
@@ -392,5 +474,98 @@ mod tests {
             1,
             "scanned PDF must be preserved on upload failure"
         );
+    }
+
+    #[test]
+    fn background_upload_command_reuses_config_and_verbosity() {
+        let background = BackgroundUpload {
+            config: PathBuf::from("/etc/scan-station/config.toml"),
+            verbose: 2,
+        };
+        let cmd = background.command(Path::new("/bin/scan-station"), Path::new("/tmp/a.pdf"));
+        assert_eq!(cmd.get_program(), "/bin/scan-station");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--config",
+                "/etc/scan-station/config.toml",
+                "-vv",
+                "upload",
+                "--remove",
+                "/tmp/a.pdf"
+            ]
+        );
+    }
+
+    #[test]
+    fn background_upload_command_omits_verbosity_by_default() {
+        let background = BackgroundUpload {
+            config: PathBuf::from("c.toml"),
+            verbose: 0,
+        };
+        let cmd = background.command(Path::new("scan-station"), Path::new("a.pdf"));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["--config", "c.toml", "upload", "--remove", "a.pdf"]);
+    }
+
+    #[test]
+    fn background_upload_conflicts_with_no_upload() {
+        let parsed =
+            Cli::try_parse_from(["scan-station", "scan", "--no-upload", "--background-upload"]);
+        assert!(parsed.is_err());
+    }
+
+    fn upload_config(dest: PathBuf) -> AppConfig {
+        AppConfig {
+            scan: ScanConfig::default(),
+            backends: vec![BackendConfig::Filesystem(FilesystemConfig {
+                path: dest,
+                retry: no_retry(),
+            })],
+            fallback_backends: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_remove_deletes_file_once_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf = tmp.path().join("scan.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        let dest = tmp.path().join("dest");
+
+        run_upload(&upload_config(dest.clone()), &pdf, true)
+            .await
+            .expect("upload should succeed");
+
+        assert!(!pdf.exists(), "--remove deletes the stored source file");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_without_remove_keeps_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf = tmp.path().join("scan.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+
+        run_upload(&upload_config(tmp.path().join("dest")), &pdf, false)
+            .await
+            .expect("upload should succeed");
+
+        assert!(pdf.exists(), "files are kept unless --remove is passed");
+    }
+
+    #[tokio::test]
+    async fn upload_remove_keeps_file_when_upload_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf = tmp.path().join("scan.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+
+        let err = run_upload(&upload_config(unwritable_dir(tmp.path())), &pdf, true)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("backends failed"), "got: {err}");
+        assert!(pdf.exists(), "a failed upload must keep the PDF for retry");
     }
 }
