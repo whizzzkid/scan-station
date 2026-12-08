@@ -1,0 +1,81 @@
+---
+title: scan-station
+description: Headless document scanning server for Fujitsu ScanSnap & SANE USB scanners with parallel multi-backend uploads.
+template: splash
+hero:
+  tagline: Press the physical button on your Fujitsu ScanSnap or SANE USB scanner and get a PDF delivered to all your document management systems in parallel.
+  actions:
+    - text: Quick Start
+      link: ./quick-start/
+      icon: right-arrow
+      variant: primary
+    - text: Upgrade from v1
+      link: ./upgrading-v1-to-v2/
+      icon: warning
+      variant: secondary
+    - text: View on GitHub
+      link: https://github.com/whizzzkid/scan-station
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard, Badge } from '@astrojs/starlight/components';
+
+<CardGrid stagger>
+  <Card title="Single-Button Headless Scanning" icon="rocket">
+    `scanbd` detects physical button presses, scans via `sane-scan-pdf`, and losslessly rotates &amp; reorders pages (`180°` + `reverse` by default).
+  </Card>
+  <Card title="Non-Blocking Background Uploads" icon="approve-check-circle">
+    Uploads run in a detached `scan-station upload --remove` process so the scanner button is free immediately for your next stack of paper.
+  </Card>
+  <Card title="Parallel Multi-Backend Delivery" icon="list-format">
+    Send every PDF simultaneously to **Filesystem**, **Papra**, **Paperless-NGX**, **S3 / MinIO**, and **Google Drive** with per-backend retries and `[[fallback_backends]]`.
+  </Card>
+  <Card title="Tiny Rust Footprint for SBCs" icon="laptop">
+    Rewritten in Rust (`v2.0.0`) with zero cloud SDKs. `discover-scanner` is ~500 KB and `scan-station` is ~1–4 MB—ideal for Raspberry Pi and DietPi.
+  </Card>
+</CardGrid>
+
+## Zero-Config Docker Quick Start
+
+No configuration file is needed for local filesystem output. Save this as `docker-compose.yaml` and run `docker compose up -d`:
+
+```yaml
+# docker-compose.yaml
+services:
+  scanner:
+    image: ghcr.io/whizzzkid/scan-station:latest
+    container_name: scanner
+    hostname: scanner
+    restart: always
+    init: true
+    privileged: true
+    environment:
+      - TZ=America/Edmonton
+    volumes:
+      - /ingest:/scans
+      - /var/run/dbus:/var/run/dbus
+```
+
+<CardGrid>
+  <LinkCard
+    title="Quick Start Guide"
+    description="Set up Docker, DietPi/SBC hosts, and verify your first button-triggered scan."
+    href="./quick-start/"
+  />
+  <LinkCard
+    title="Upload Backends"
+    description="Configure Filesystem, Papra, Paperless-NGX, S3 / MinIO, Google Drive, and fallback targets."
+    href="./backends/"
+  />
+  <LinkCard
+    title="Hardware Compatibility"
+    description="Fujitsu ScanSnap S1500/iX500/iX1500 and non-Fujitsu SANE scanners via USB matching."
+    href="./hardware-compatibility/"
+  />
+  <LinkCard
+    title="CLI & Architecture"
+    description="Explore scan-station subcommands, discover-scanner flags, and the Rust workspace design."
+    href="./cli-reference/"
+  />
+</CardGrid>

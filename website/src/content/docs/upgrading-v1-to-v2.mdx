@@ -1,0 +1,65 @@
+---
+title: Upgrading from v1 to v2
+description: Breaking changes and migration steps when upgrading scan-station from v1 shell scripts to the v2.0.0 Rust binary.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`scan-station` v2.0.0 replaces the v1 shell-script image (`scan.sh` + `discover.sh`) with the compiled Rust `scan-station` and `discover-scanner` binaries.
+
+<Aside type="caution" title="Review before pulling v2">
+  If you upgrade an existing v1 container in place without updating your environment variables and Compose flags, lowercase variables will be silently ignored and defaults will apply.
+</Aside>
+
+## Breaking Changes Summary
+
+| v1 Behavior | v2 Behavior | What to Do |
+|---|---|---|
+| Lowercase env vars `vendor`, `dpi`, `mode`, `file_prefix`, `date_format` | Uppercase `SCAN_VENDOR`, `SCAN_DPI`, `SCAN_MODE`, `SCAN_FILE_PREFIX`, `SCAN_DATE_FORMAT` | Rename them. Old lowercase names are ignored silently, so defaults apply and non-Fujitsu scanners will not be found at startup. |
+| `date_format` uses GNU `date` syntax (`%3N`, `%Z`) | `SCAN_DATE_FORMAT` uses Chrono `strftime` (`%3f`) | Rewrite custom formats. Default changed to `%Y-%m-%d-%H%M%S-%3f`, so filenames no longer end in a timezone. |
+| Custom scripts overlaid at `/etc/scanbd/scripts/scan.sh` | That script no longer runs; the button calls `/etc/scanbd/scripts/scan-station` | Point `SCAN_PROGRAM` at your scan engine instead of overlaying `/etc/scanbd/scripts/scan.sh`. |
+| Pages saved as scanned (often upside down, back page first) | Pages rotated `180°` and reversed (`reverse`) by default | Set `SCAN_ROTATE=0` and `SCAN_PAGE_ORDER=normal` to keep the v1 raw output. |
+| Scan blocks the button until upload finishes | Uploads run in a detached background process | Add `init: true` to the Compose service (`docker run --init`) so finished upload processes are reaped. |
+
+## What's New in v2
+
+- **Optional multi-backend TOML config**: Mount `/etc/scan-station/config.toml` to upload in parallel to Filesystem, Papra, Paperless-NGX, S3 / MinIO, and Google Drive.
+- **Fallback backends**: Configure `[[fallback_backends]]` to catch PDFs when a primary backend fails after retries.
+- **Zero-config compatibility**: With no `config.toml` mounted, v2 behaves like v1 and writes PDFs atomically to `/scans`.
+
+## Migration Example
+
+**Before (v1):**
+
+```yaml
+services:
+  scanner:
+    image: ghcr.io/whizzzkid/scan-station:1
+    privileged: true
+    environment:
+      - vendor=fujitsu
+      - dpi=300
+      - mode=Color
+      - date_format=%Y-%m-%d-%H%M%S-%3N-%Z
+```
+
+**After (v2):**
+
+```yaml
+services:
+  scanner:
+    image: ghcr.io/whizzzkid/scan-station:latest
+    init: true
+    privileged: true
+    environment:
+      - SCAN_VENDOR=fujitsu
+      - SCAN_DPI=300
+      - SCAN_MODE=Color
+      - SCAN_DATE_FORMAT=%Y-%m-%d-%H%M%S-%3f
+      # Optional: keep v1 raw page orientation
+      # - SCAN_ROTATE=0
+      # - SCAN_PAGE_ORDER=normal
+    volumes:
+      - /ingest:/scans
+      - /var/run/dbus:/var/run/dbus
+```

@@ -3,6 +3,7 @@ target/
 .github/
 .claude/
 docs/
+website/
 example/
 assets/
 *.md

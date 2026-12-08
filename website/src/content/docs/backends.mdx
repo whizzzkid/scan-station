@@ -1,0 +1,205 @@
+---
+title: Upload Backends
+description: Configure parallel uploads to Filesystem, Papra, Paperless-NGX, S3 / MinIO, and Google Drive with retries and fallback backends.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Each `[[backends]]` table in `/etc/scan-station/config.toml` defines an upload target. `scan-station` dispatches uploads to **all configured backends in parallel** using `tokio::task::JoinSet`. You can also configure multiple instances of the same backend type.
+
+## Backend Configurations
+
+<Tabs>
+  <TabItem label="Filesystem">
+
+Writes atomically via a temporary file and rename in the destination directory so folder watchers never observe partial PDFs.
+
+```toml
+[[backends]]
+type = "filesystem"
+path = "/scans"
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `path` | yes | Target directory (created on demand if needed) |
+
+  </TabItem>
+  <TabItem label="Papra">
+
+Uploads to [Papra](https://papra.app) via its REST API. Papra de-duplicates by SHA-256: if an identical file already exists (HTTP 409 `document.already_exists`), the upload is treated as successful.
+
+```toml
+[[backends]]
+type = "papra"
+api_url = "https://papra.example.com"
+api_key = "${PAPRA_API_KEY}"
+organization_id = "org-12345"
+# ocr_language is ignored by Papra; configure DOCUMENTS_OCR_LANGUAGES on the server
+
+[backends.retry]
+max_retries = 3
+retry_delay_ms = 2000
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `api_url` | yes | Papra instance URL |
+| `api_key` | yes | API key (use `${ENV_VAR}` for secrets) |
+| `organization_id` | yes | Organization ID to upload into |
+| `ocr_language` | no | **Ignored** — Papra's upload API has no per-upload OCR option. Set `DOCUMENTS_OCR_LANGUAGES` on the Papra server. |
+
+Pass the secret in Docker Compose:
+
+```yaml
+environment:
+  - PAPRA_API_KEY=${PAPRA_API_KEY}
+```
+
+  </TabItem>
+  <TabItem label="Paperless-NGX">
+
+Uploads to [Paperless-NGX](https://docs.paperless-ngx.com) for automatic OCR, tagging, and indexing.
+
+<Aside type="note">
+  Paperless-NGX's `post_document` endpoint expects **numeric primary key IDs** for `correspondent`, `document_type`, and `tags`—not string names.
+</Aside>
+
+```toml
+[[backends]]
+type = "paperless"
+api_url = "https://paperless.example.com"
+token = "${PAPERLESS_TOKEN}"
+title = "Scanned Document"
+correspondent = 1
+document_type = 2
+tags = [1, 4]
+
+[backends.retry]
+max_retries = 3
+retry_delay_ms = 2000
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `api_url` | yes | Paperless-NGX instance URL |
+| `token` | yes | API auth token (use `${ENV_VAR}`) |
+| `title` | no | Default document title |
+| `correspondent` | no | Numeric correspondent ID |
+| `document_type` | no | Numeric document type ID |
+| `tags` | no | List of numeric tag IDs |
+
+  </TabItem>
+  <TabItem label="S3 / MinIO">
+
+Uploads to any S3-compatible object storage (AWS S3, MinIO, Backblaze B2, Cloudflare R2) using hand-rolled `SigV4` signing—no AWS SDK included.
+
+**AWS S3 (virtual-hosted style):**
+
+```toml
+[[backends]]
+type = "s3"
+bucket = "my-scans"
+region = "us-east-1"
+prefix = "scans/2026/"
+access_key_id = "${AWS_ACCESS_KEY_ID}"
+secret_access_key = "${AWS_SECRET_ACCESS_KEY}"
+
+[backends.retry]
+max_retries = 3
+retry_delay_ms = 5000
+```
+
+**MinIO / self-hosted S3 (path-style via `endpoint`):**
+
+```toml
+[[backends]]
+type = "s3"
+bucket = "scans"
+region = "us-east-1"
+endpoint = "https://minio.local:9000"
+access_key_id = "${MINIO_ACCESS_KEY}"
+secret_access_key = "${MINIO_SECRET_KEY}"
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `bucket` | yes | S3 bucket name |
+| `region` | no | AWS region (default: `us-east-1`) |
+| `endpoint` | no | Custom endpoint URL (enables path-style requests for MinIO, etc.) |
+| `prefix` | no | Object key prefix (e.g., `scans/`) |
+| `access_key_id` | yes | AWS access key or MinIO user |
+| `secret_access_key` | yes | AWS secret key or MinIO password |
+
+  </TabItem>
+  <TabItem label="Google Drive">
+
+Uploads to a Google Drive folder inside a **Shared Drive** using RS256 JWT service-account authentication.
+
+```toml
+[[backends]]
+type = "google_drive"
+credentials_file = "/etc/scan-station/gcloud-sa.json"
+folder_id = "1ABCdef_ghijklmnop"
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `credentials_file` | yes | Path to service account JSON key file |
+| `folder_id` | yes | ID of a folder **inside a Shared Drive** |
+
+<Aside type="caution" title="Retries default to 0 for Google Drive">
+  Google Drive's upload endpoint has no idempotency key, so retrying after a lost response (e.g. a timeout after Drive already stored the file) creates a duplicate. Set `[backends.retry] max_retries` explicitly if duplicates are acceptable, or pair Drive with `[[fallback_backends]]` instead.
+</Aside>
+
+**Service Account Setup:**
+
+1. Create a service account in [Google Cloud Console](https://console.cloud.google.com/iam-admin/serviceaccounts).
+2. Enable the **Google Drive API**.
+3. Download the JSON key file.
+4. Create (or pick) a **Shared Drive**, add the service account email as a **Content manager**, and use a folder inside it as `folder_id`. A personal My Drive folder will fail with `403 storageQuotaExceeded` because service accounts have no personal storage quota.
+5. Mount the key file into Docker:
+
+```yaml
+volumes:
+  - ./gcloud-sa.json:/etc/scan-station/gcloud-sa.json:ro
+```
+
+  </TabItem>
+</Tabs>
+
+## Retries & Fallback Backends
+
+Every backend supports an optional `[backends.retry]` block (default: `max_retries = 2`, `retry_delay_ms = 2000`; except `google_drive` where `max_retries` defaults to `0`):
+
+```toml
+[backends.retry]
+max_retries = 3          # set 0 to disable retries
+retry_delay_ms = 2000    # delay between attempts in milliseconds
+```
+
+### Error Handling Lifecycle
+
+1. Each backend retries failed uploads (`max_retries` extra attempts, `retry_delay_ms` apart).
+2. Backends are independent: one backend failing never blocks the others.
+3. Backends listed under `[[fallback_backends]]` (same syntax as `[[backends]]`) receive the PDF **only when at least one primary backend still failed after its retries**. If a fallback accepts the file, the scan is treated as saved (a warning is logged) and the temporary PDF is removed.
+4. If no fallback accepted the file (or none is configured), the PDF is preserved in `tmp_dir` (`/tmp/scan-station`) and the log prints the `scan-station upload <path>` command to retry manually.
+
+```toml
+[[backends]]
+type = "papra"
+api_url = "https://papra.example.com"
+api_key = "${PAPRA_API_KEY}"
+organization_id = "org-12345"
+
+# Only used when Papra fails after retries. Directory is created on demand.
+[[fallback_backends]]
+type = "filesystem"
+path = "/scans/failed"
+```
+
+<Aside type="tip">
+  `/tmp/scan-station` is not a persistent volume by default. Mount `./failed-scans:/tmp/scan-station` in Docker Compose if you want preserved failed scans to survive container recreation.
+</Aside>
+
+Run `scan-station validate` to verify both primary `[[backends]]` and `[[fallback_backends]]`.

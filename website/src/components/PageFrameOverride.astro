@@ -1,0 +1,15 @@
+---
+import DefaultPageFrame from '@astrojs/starlight/components/PageFrame.astro';
+---
+
+<div class="scan-aurora-bg" aria-hidden="true">
+  <div class="scan-aurora-orb scan-aurora-orb-1"></div>
+  <div class="scan-aurora-orb scan-aurora-orb-2"></div>
+  <div class="scan-aurora-orb scan-aurora-orb-3"></div>
+</div>
+
+<DefaultPageFrame {...Astro.props}>
+  <slot name="header" slot="header" />
+  <slot name="sidebar" slot="sidebar" />
+  <slot />
+</DefaultPageFrame>
