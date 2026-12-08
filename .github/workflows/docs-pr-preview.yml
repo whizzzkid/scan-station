@@ -115,6 +115,8 @@ jobs:
 
       - name: Post or update sticky PR preview comment
         uses: actions/github-script@v7
+        env:
+          CHANGED_FILES: ${{ steps.changed.outputs.files }}
         with:
           script: |
             const prNumber = context.payload.pull_request.number;
@@ -122,7 +124,7 @@ jobs:
             const repo = context.repo.repo;
             const previewUrl = `https://${owner}.github.io/${repo}/pr-${prNumber}/`;
             const marker = '<!-- scan-station-docs-preview -->';
-            const changed = `${{ steps.changed.outputs.files }}`;
+            const changed = process.env.CHANGED_FILES || '_No markdown pages modified_';
 
             const body = [
               marker,
