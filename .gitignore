@@ -1,3 +1,7 @@
 /target
 .claude/settings.local.json
 .env
+website/node_modules
+website/dist
+website/.astro
+

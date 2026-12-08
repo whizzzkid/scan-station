@@ -1,0 +1,125 @@
+---
+title: Quick Start
+description: Deploy scan-station v2.0.0 with zero-config Docker on a Raspberry Pi, DietPi, or Linux SBC and verify your first scan.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+`scan-station` works out of the box with **zero configuration files**. Mount a host directory to `/scans`, forward the host DBus socket, and press the scan button on your USB scanner.
+
+## How It Works
+
+<Steps>
+
+1. **Press the scan button** on your connected USB scanner.
+2. **`scanbd` detects the button press** and invokes `/etc/scanbd/scripts/scan-station`, which restores container environment variables and runs `scan-station scan --background-upload`.
+3. **The document is scanned to PDF** via `sane-scan-pdf`, then losslessly rotated (`180°`) and reordered (`reverse`) by default.
+4. **The button is free immediately** while a detached `scan-station upload --remove` process delivers the PDF to all configured backends in parallel.
+
+</Steps>
+
+## Docker Setup
+
+<Tabs>
+  <TabItem label="Zero-Config (Filesystem)">
+
+```yaml
+# docker-compose.yaml
+services:
+  scanner:
+    image: ghcr.io/whizzzkid/scan-station:latest
+    container_name: scanner
+    hostname: scanner
+    restart: always
+    init: true
+    privileged: true
+    environment:
+      - TZ=America/Edmonton
+    volumes:
+      - /ingest:/scans
+      - /var/run/dbus:/var/run/dbus
+```
+
+  </TabItem>
+  <TabItem label="Multi-Backend (with config.toml)">
+
+```yaml
+# docker-compose.yaml
+services:
+  scanner:
+    image: ghcr.io/whizzzkid/scan-station:latest
+    container_name: scanner
+    hostname: scanner
+    restart: always
+    init: true
+    privileged: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      - TZ=America/Edmonton
+      - PAPRA_API_KEY=${PAPRA_API_KEY}
+      - PAPERLESS_TOKEN=${PAPERLESS_TOKEN}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+    volumes:
+      - /ingest:/scans
+      - /var/run/dbus:/var/run/dbus
+      - ./config.toml:/etc/scan-station/config.toml:ro
+```
+
+  </TabItem>
+</Tabs>
+
+<Aside type="caution" title="Required container flags">
+  - `init: true` (or `docker run --init`) is required so PID 1 reaps detached `scan-station upload --remove` background processes.
+  - `privileged: true` grants USB device access for `discover-scanner`, `scanbd`, and SANE.
+  - `/var/run/dbus:/var/run/dbus` is required for USB/DBus communication with `scanbd`.
+</Aside>
+
+Start the container:
+
+```sh
+docker compose up -d
+```
+
+## DietPi / SBC Provisioning
+
+On single-board computers such as Raspberry Pi (DietPi, Raspberry Pi OS, or Debian):
+
+<Steps>
+
+1. **Install Docker &amp; Docker Compose** and ensure `dbus` is running on the host (`/var/run/dbus` exists).
+2. **Connect your USB scanner** and verify it appears in `lsusb`.
+3. **Create your ingest directory** (e.g., `/ingest` or an NFS mount) and start `docker compose up -d`.
+4. **Bound Docker logs** on SD-card-backed SBCs using `max-size: "10m"` and `max-file: "3"` as shown in the multi-backend compose example above.
+
+</Steps>
+
+## Verifying Your Setup
+
+Check container startup logs to confirm `discover-scanner` found your scanner and `scanbd` is polling:
+
+```sh
+docker compose logs -f scanner
+```
+
+You can also validate your configuration and test backend connectivity without scanning a page:
+
+```sh
+docker compose exec scanner scan-station validate
+```
+
+To trigger a test scan manually from the CLI without pressing the hardware button:
+
+```sh
+docker compose exec scanner scan-station scan
+```
+
+## Next Steps
+
+- Upgrading from v1 shell scripts? Read the [v1 to v2 upgrade guide](../upgrading-v1-to-v2/).
+- Want to upload to Papra, Paperless-NGX, S3, or Google Drive? See [Upload Backends](../backends/).
+- Using a non-Fujitsu scanner? Check [Hardware Compatibility](../hardware-compatibility/).

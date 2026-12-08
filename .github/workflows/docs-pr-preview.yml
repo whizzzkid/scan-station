@@ -1,0 +1,214 @@
+name: Docs PR Preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - "website/**"
+      - ".github/workflows/docs-pr-preview.yml"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: docs-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Typecheck Astro & Starlight content
+        working-directory: website
+        run: npm run check
+
+      - name: Build PR preview
+        working-directory: website
+        run: |
+          BASE_PATH="/${{ github.event.repository.name }}/pr-${{ github.event.pull_request.number }}"
+          npm run build -- --base "${BASE_PATH}"
+
+      - name: Validate built HTML and SEO/AI artifacts
+        working-directory: website
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const required = [
+              "dist/index.html",
+              "dist/404.html",
+              "dist/sitemap-index.xml",
+              "dist/robots.txt",
+              "dist/llms.txt",
+              "dist/llms-full.txt",
+              "dist/agent-manifest.txt"
+            ];
+            for (const file of required) {
+              if (!fs.existsSync(file)) {
+                console.error("Missing required build artifact:", file);
+                process.exit(1);
+              }
+            }
+            console.log("Verified all required build & SEO/AI artifacts.");
+          '
+
+      - name: Deploy PR preview to gh-pages subfolder
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          WORKTREE_DIR="$(mktemp -d)"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages --depth=1
+            git worktree add "$WORKTREE_DIR" origin/gh-pages
+            git -C "$WORKTREE_DIR" checkout -B gh-pages
+          else
+            git worktree add --orphan -b gh-pages "$WORKTREE_DIR"
+            git -C "$WORKTREE_DIR" rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          rm -rf "$WORKTREE_DIR/pr-${PR_NUM}"
+          mkdir -p "$WORKTREE_DIR/pr-${PR_NUM}"
+          cp -a website/dist/. "$WORKTREE_DIR/pr-${PR_NUM}/"
+          touch "$WORKTREE_DIR/.nojekyll"
+
+          git -C "$WORKTREE_DIR" add -A
+          if ! git -C "$WORKTREE_DIR" diff --cached --quiet; then
+            git -C "$WORKTREE_DIR" commit -m "docs: deploy PR #${PR_NUM} preview"
+            git -C "$WORKTREE_DIR" push origin gh-pages
+          else
+            echo "No preview changes to push."
+          fi
+
+      - name: Collect changed docs pages
+        id: changed
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- website/src/content/docs/ | head -n 20 || true)
+          echo "files<<EOF" >> "$GITHUB_OUTPUT"
+          if [ -z "$FILES" ]; then
+            echo "_No markdown pages modified (theme/config/workflow change)_" >> "$GITHUB_OUTPUT"
+          else
+            echo "$FILES" | sed 's/^/- `/' | sed 's/$/`/' >> "$GITHUB_OUTPUT"
+          fi
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Post or update sticky PR preview comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const previewUrl = `https://${owner}.github.io/${repo}/pr-${prNumber}/`;
+            const marker = '<!-- scan-station-docs-preview -->';
+            const changed = `${{ steps.changed.outputs.files }}`;
+
+            const body = [
+              marker,
+              '### Documentation Preview Deployed',
+              '',
+              `**Live Preview:** ${previewUrl}`,
+              `**Commit:** \`${context.payload.pull_request.head.sha.slice(0, 7)}\``,
+              '**Status:** Build & HTML/SEO validation passed',
+              '',
+              '**Changed Docs:**',
+              changed,
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: prNumber,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body,
+              });
+            }
+
+  cleanup:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Remove PR preview subfolder from gh-pages
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          if ! git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            echo "gh-pages branch does not exist; nothing to clean."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          WORKTREE_DIR="$(mktemp -d)"
+          git fetch origin gh-pages --depth=1
+          git worktree add "$WORKTREE_DIR" origin/gh-pages
+          git -C "$WORKTREE_DIR" checkout -B gh-pages
+
+          if [ -d "$WORKTREE_DIR/pr-${PR_NUM}" ]; then
+            rm -rf "$WORKTREE_DIR/pr-${PR_NUM}"
+            git -C "$WORKTREE_DIR" add -A
+            git -C "$WORKTREE_DIR" commit -m "docs: remove PR #${PR_NUM} preview"
+            git -C "$WORKTREE_DIR" push origin gh-pages
+          fi
+
+      - name: Update sticky PR comment after cleanup
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const marker = '<!-- scan-station-docs-preview -->';
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: prNumber,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body: `${marker}\n### Documentation Preview Cleaned Up\n\nThis PR was closed and its ephemeral preview has been removed.`,
+              });
+            }
