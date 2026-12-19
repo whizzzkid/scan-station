@@ -125,7 +125,7 @@ jobs:
             -e PAPRA_API_KEY='tok_quote"hash#dollar$val' \
             scan-station:test sh -c '
               set -eu
-              sed "/^discover-scanner$/,\$d" /usr/local/bin/start-scanbd | sh
+              sed "/^exec discover-scanner/,\$d" /usr/local/bin/start-scanbd | sh
               mkdir -p /tmp/mockbin /scans
               cat > /tmp/mockbin/mock-scan << "EOF"
           #!/bin/sh

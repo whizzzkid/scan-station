@@ -11,5 +11,4 @@ set -eu
     export -p > /run/scan-station.env
 )
 
-discover-scanner
-exec scanbd -d1 -f
+exec discover-scanner --watch -- scanbd -d1 -f

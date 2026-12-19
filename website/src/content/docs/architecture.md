@@ -9,8 +9,8 @@ description: System architecture of scan-station including SANE, scanbd, DBus so
 
 1. **Container Startup (`/usr/local/bin/start-scanbd`)**:
    - Persists container environment variables to `/run/scan-station.env` (`umask 077`, `export -p`) because upstream `scanbd` invokes action scripts via `execle()` with a stripped environment (`PATH`, `PWD`, `USER`, `HOME`, `SCANBD_DEVICE`, `SCANBD_ACTION`).
-   - Runs `discover-scanner` once to resolve the USB `VID:PID` via `lsusb` and write `usb 0x<vid> 0x<pid>` to `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf`.
-   - Starts `scanbd -d1 -f` in the foreground, communicating with USB/DBus via the forwarded `/var/run/dbus` socket.
+   - Runs `discover-scanner --watch -- scanbd -d1 -f`, which monitors `lsusb` for the configured scanner's USB bus/device address and `VID:PID`, writes `usb 0x<vid> 0x<pid>` to `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf`, and supervises `scanbd -d1 -f`.
+   - Because `scanbd`'s `libudev` hotplug monitor does not receive host `udevd` netlink events inside a container, `discover-scanner --watch` automatically stops `scanbd` when the scanner sleeps/disconnects and restarts it once the scanner wakes up or re-enumerates on a new USB device address.
 2. **Button Press**:
    - `scanbd` detects the physical button press and executes `/etc/scanbd/scripts/scan-station`.
    - The trigger script sources `/run/scan-station.env` and `exec`s `scan-station scan --background-upload`.

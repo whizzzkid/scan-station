@@ -130,5 +130,5 @@ COPY --chmod=0755 conf/scanbd-trigger /etc/scanbd/scripts/scan-station
 ENV TZ=Etc/UTC
 VOLUME ["/scans", "/etc/scan-station"]
 
-# Persist container env vars for scanbd, discover USB scanner, and start scanbd
+# Persist container env vars for scanbd, watch USB scanner for sleep/wake, and supervise scanbd
 CMD ["/usr/local/bin/start-scanbd"]

@@ -1,6 +1,35 @@
 use clap::Parser;
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
+const SLEEP_SLICE: Duration = Duration::from_millis(100);
+const CHILD_STOP_POLL: Duration = Duration::from_millis(50);
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    // SAFETY: `handle_shutdown_signal` only performs an async-signal-safe atomic store.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
 
 #[derive(Debug, Parser)]
 #[command(name = "discover-scanner")]
@@ -29,13 +58,45 @@ struct Cli {
     /// Directory for scanbd config files
     #[arg(long, default_value = "/etc/scanbd")]
     scanbd_conf_dir: PathBuf,
+
+    /// Watch for scanner sleep/wake/reconnect events and supervise the command given after `--`.
+    #[arg(long)]
+    watch: bool,
+
+    /// Polling interval in seconds when `--watch` is enabled.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..))]
+    poll_interval: u64,
+
+    /// Seconds to wait after a scanner wakes/reconnects before starting the supervised command.
+    #[arg(long, default_value_t = 1)]
+    settle_delay: u64,
+
+    /// Command to supervise in `--watch` mode (passed after `--`).
+    #[arg(last = true)]
+    command: Vec<String>,
 }
 
-/// A discovered USB device with 4-digit hex vendor and product IDs.
-#[derive(Debug, PartialEq, Eq)]
+/// A discovered USB device with bus/device address and 4-digit hex vendor/product IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct UsbDevice {
+    bus: String,
+    dev: String,
     vid: String,
     pid: String,
+}
+
+impl fmt::Display for UsbDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.bus.is_empty() || self.dev.is_empty() {
+            write!(f, "usb 0x{} 0x{}", self.vid, self.pid)
+        } else {
+            write!(
+                f,
+                "usb 0x{} 0x{} (bus {} device {})",
+                self.vid, self.pid, self.bus, self.dev
+            )
+        }
+    }
 }
 
 /// Validate and normalize a scanner vendor identifier to lowercase.
@@ -177,6 +238,21 @@ fn is_hex4(s: &str) -> bool {
     s.len() == 4 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Extract `(bus, dev)` from an `lsusb` prefix such as `"Bus 001 Device 004: "`.
+fn parse_bus_dev(prefix: &str) -> (String, String) {
+    let mut tokens = prefix.split_whitespace();
+    let mut bus = None;
+    let mut dev = None;
+    while let Some(tok) = tokens.next() {
+        if tok == "Bus" {
+            bus = tokens.next().map(|s| s.trim_end_matches(':').to_owned());
+        } else if tok == "Device" {
+            dev = tokens.next().map(|s| s.trim_end_matches(':').to_owned());
+        }
+    }
+    (bus.unwrap_or_default(), dev.unwrap_or_default())
+}
+
 /// Parse `lsusb` output to find a device whose description matches `vendor`.
 ///
 /// Expected line format: `Bus 001 Device 004: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500`
@@ -189,7 +265,8 @@ fn find_device(lsusb_output: &str, vendor: &str) -> Option<UsbDevice> {
 /// Parse `lsusb` output to find the first device satisfying `matcher`.
 fn find_matching_device(lsusb_output: &str, matcher: &UsbMatch) -> Option<UsbDevice> {
     lsusb_output.lines().find_map(|line| {
-        let after_id = line.split_once("ID ")?.1.trim_start();
+        let (prefix, rest) = line.split_once("ID ")?;
+        let after_id = rest.trim_start();
         let mut parts = after_id.splitn(2, char::is_whitespace);
         let id = parts.next()?;
         let description = parts.next().unwrap_or("").trim();
@@ -197,7 +274,10 @@ fn find_matching_device(lsusb_output: &str, matcher: &UsbMatch) -> Option<UsbDev
         if !is_hex4(vid) || !is_hex4(pid) {
             return None;
         }
+        let (bus, dev) = parse_bus_dev(prefix);
         let device = UsbDevice {
+            bus,
+            dev,
             vid: vid.to_ascii_lowercase(),
             pid: pid.to_ascii_lowercase(),
         };
@@ -240,7 +320,268 @@ fn write_device_configs(
     Ok((sane_path, scanbd_path))
 }
 
+fn run_lsusb() -> Result<String, String> {
+    let output = Command::new("lsusb")
+        .output()
+        .map_err(|e| format!("failed to run lsusb: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("lsusb failed: {stderr}"));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Sleep for `duration`, waking early if `shutdown` becomes `true`.
+/// Returns `true` if interrupted by shutdown.
+fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while !shutdown.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(SLEEP_SLICE));
+    }
+    true
+}
+
+/// Gracefully stop a supervised child process (`SIGTERM`, then `SIGKILL` after `grace_timeout`).
+fn stop_child(child: &mut Child, grace_timeout: Duration) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: Sending SIGTERM to our own live child PID is safe.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+
+    let deadline = Instant::now() + grace_timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "warning: supervised process did not exit after SIGTERM; sending SIGKILL"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(CHILD_STOP_POLL);
+            }
+            Err(e) => {
+                eprintln!("warning: failed to wait on supervised process: {e}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+struct WatchOptions<'a> {
+    vendor: &'a str,
+    matcher: &'a UsbMatch,
+    sane_conf_dir: &'a Path,
+    scanbd_conf_dir: &'a Path,
+    command: &'a [String],
+    poll_interval: Duration,
+    settle_delay: Duration,
+    grace_timeout: Duration,
+}
+
+fn spawn_supervised(opts: &WatchOptions<'_>, device: &UsbDevice) -> Result<Child, String> {
+    let (sane_path, scanbd_path) = write_device_configs(
+        opts.vendor,
+        device,
+        opts.sane_conf_dir,
+        opts.scanbd_conf_dir,
+    )?;
+    eprintln!(
+        "wrote config to {} and {}",
+        sane_path.display(),
+        scanbd_path.display()
+    );
+
+    let (program, args) = opts
+        .command
+        .split_first()
+        .ok_or_else(|| "supervised command must not be empty".to_owned())?;
+    eprintln!("starting {}", opts.command.join(" "));
+    Command::new(program)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("failed to start {program}: {e}"))
+}
+
+struct WatchState {
+    child: Option<Child>,
+    current_device: Option<UsbDevice>,
+    has_seen_device: bool,
+    waiting_logged: bool,
+}
+
+impl WatchState {
+    fn new() -> Self {
+        Self {
+            child: None,
+            current_device: None,
+            has_seen_device: false,
+            waiting_logged: false,
+        }
+    }
+
+    fn reap_if_exited(&mut self, cmd_name: &str) {
+        let Some(ref mut proc) = self.child else {
+            return;
+        };
+        match proc.try_wait() {
+            Ok(Some(status)) => {
+                eprintln!(
+                    "{cmd_name} exited unexpectedly ({status}); will restart while scanner is online"
+                );
+                self.child = None;
+                self.current_device = None;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("warning: failed to check {cmd_name} status: {e}");
+                self.child = None;
+                self.current_device = None;
+            }
+        }
+    }
+
+    fn start_for_device(&mut self, opts: &WatchOptions<'_>, device: UsbDevice) {
+        match spawn_supervised(opts, &device) {
+            Ok(proc) => {
+                self.child = Some(proc);
+                self.current_device = Some(device);
+                self.has_seen_device = true;
+                self.waiting_logged = false;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+            }
+        }
+    }
+
+    /// Reconcile the running child process with the newly detected USB device.
+    /// Returns `true` if interrupted by `shutdown`.
+    fn reconcile(
+        &mut self,
+        opts: &WatchOptions<'_>,
+        cmd_name: &str,
+        detected: Option<UsbDevice>,
+        shutdown: &AtomicBool,
+    ) -> bool {
+        match (&self.current_device, detected) {
+            (Some(cur), Some(det)) if *cur == det => false,
+            (Some(cur), Some(det)) => {
+                eprintln!(
+                    "{} scanner re-enumerated ({cur} -> {det}); restarting {cmd_name}",
+                    opts.vendor
+                );
+                if let Some(mut proc) = self.child.take() {
+                    stop_child(&mut proc, opts.grace_timeout);
+                }
+                self.current_device = None;
+                if sleep_interruptible(opts.settle_delay, shutdown) {
+                    return true;
+                }
+                self.start_for_device(opts, det);
+                false
+            }
+            (Some(cur), None) => {
+                eprintln!(
+                    "{} scanner offline ({cur}); stopping {cmd_name} and waiting for wake",
+                    opts.vendor
+                );
+                if let Some(mut proc) = self.child.take() {
+                    stop_child(&mut proc, opts.grace_timeout);
+                }
+                self.current_device = None;
+                self.waiting_logged = true;
+                false
+            }
+            (None, Some(det)) => {
+                if self.has_seen_device || self.waiting_logged {
+                    eprintln!("{} scanner came online: {det}", opts.vendor);
+                    if sleep_interruptible(opts.settle_delay, shutdown) {
+                        return true;
+                    }
+                } else {
+                    eprintln!("{} scanner found: {det}", opts.vendor);
+                }
+                self.start_for_device(opts, det);
+                false
+            }
+            (None, None) => {
+                if !self.waiting_logged {
+                    eprintln!(
+                        "waiting for {} scanner to come online (matcher: {:?})...",
+                        opts.vendor, opts.matcher
+                    );
+                    self.waiting_logged = true;
+                }
+                false
+            }
+        }
+    }
+}
+
+fn watch_loop<F>(opts: &WatchOptions<'_>, mut probe: F, shutdown: &AtomicBool)
+where
+    F: FnMut() -> Result<String, String>,
+{
+    let cmd_name = opts
+        .command
+        .first()
+        .map_or("supervised command", String::as_str);
+
+    let mut state = WatchState::new();
+
+    while !shutdown.load(Ordering::SeqCst) {
+        state.reap_if_exited(cmd_name);
+
+        match probe() {
+            Ok(stdout) => {
+                let detected = find_matching_device(&stdout, opts.matcher);
+                if state.reconcile(opts, cmd_name, detected, shutdown) {
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!("warning: {e}; keeping current state");
+            }
+        }
+
+        if sleep_interruptible(opts.poll_interval, shutdown) {
+            break;
+        }
+    }
+
+    if let Some(mut proc) = state.child {
+        eprintln!("shutting down {cmd_name}");
+        stop_child(&mut proc, opts.grace_timeout);
+    }
+}
+
 fn run(cli: &Cli) -> Result<(), String> {
+    if cli.watch && cli.command.is_empty() {
+        return Err(
+            "--watch requires a command to supervise after '--' (e.g. discover-scanner --watch -- scanbd -d1 -f)"
+                .into(),
+        );
+    }
+    if !cli.watch && !cli.command.is_empty() {
+        return Err("trailing command is only valid with --watch".into());
+    }
+
     let env_vendor = std::env::var("SCAN_VENDOR").ok();
     let vendor = resolve_vendor(cli.vendor.as_deref(), env_vendor.as_deref(), &cli.config)?;
     let env_match = std::env::var("SCAN_USB_MATCH").ok();
@@ -251,16 +592,23 @@ fn run(cli: &Cli) -> Result<(), String> {
         &vendor,
     )?;
 
-    let output = Command::new("lsusb")
-        .output()
-        .map_err(|e| format!("failed to run lsusb: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("lsusb failed: {stderr}"));
+    if cli.watch {
+        install_signal_handlers();
+        let opts = WatchOptions {
+            vendor: &vendor,
+            matcher: &matcher,
+            sane_conf_dir: &cli.sane_conf_dir,
+            scanbd_conf_dir: &cli.scanbd_conf_dir,
+            command: &cli.command,
+            poll_interval: Duration::from_secs(cli.poll_interval),
+            settle_delay: Duration::from_secs(cli.settle_delay),
+            grace_timeout: SHUTDOWN_GRACE_TIMEOUT,
+        };
+        watch_loop(&opts, run_lsusb, &SHUTDOWN);
+        return Ok(());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = run_lsusb()?;
     let device = find_matching_device(&stdout, &matcher).ok_or_else(|| {
         format!(
             "{vendor} scanner not found in lsusb output (matcher: {matcher:?}); if the SANE \
@@ -268,10 +616,7 @@ fn run(cli: &Cli) -> Result<(), String> {
         )
     })?;
 
-    eprintln!(
-        "{vendor} scanner found: usb 0x{} 0x{}",
-        device.vid, device.pid
-    );
+    eprintln!("{vendor} scanner found: {device}");
 
     let (sane_path, scanbd_path) =
         write_device_configs(&vendor, &device, &cli.sane_conf_dir, &cli.scanbd_conf_dir)?;
@@ -311,8 +656,10 @@ Bus 002 Device 002: ID 0bda:8153 Realtek RTL8153 Gigabit Ethernet";
         assert_eq!(
             device,
             UsbDevice {
+                bus: "001".into(),
+                dev: "004".into(),
                 vid: "04c5".into(),
-                pid: "1156".into()
+                pid: "1156".into(),
             }
         );
     }
@@ -323,8 +670,10 @@ Bus 002 Device 002: ID 0bda:8153 Realtek RTL8153 Gigabit Ethernet";
         assert_eq!(
             device,
             UsbDevice {
+                bus: "001".into(),
+                dev: "004".into(),
                 vid: "04c5".into(),
-                pid: "1156".into()
+                pid: "1156".into(),
             }
         );
     }
@@ -364,8 +713,10 @@ Bus 001 Device 003: ID cccc:dddd Fujitsu Second";
         assert_eq!(
             device,
             UsbDevice {
+                bus: "001".into(),
+                dev: "002".into(),
                 vid: "aaaa".into(),
-                pid: "bbbb".into()
+                pid: "bbbb".into(),
             }
         );
     }
@@ -418,6 +769,8 @@ Bus 001 Device 003: ID cccc:dddd Fujitsu Second";
         std::os::unix::fs::symlink(&original_sane, scanbd_dir.join("fujitsu.conf")).unwrap();
 
         let device = UsbDevice {
+            bus: "001".into(),
+            dev: "004".into(),
             vid: "04c5".into(),
             pid: "1156".into(),
         };
@@ -458,8 +811,10 @@ Bus 001 Device 006: ID 04b8:0150 Seiko Epson Corp. ES-400";
         assert_eq!(
             device,
             UsbDevice {
+                bus: "001".into(),
+                dev: "005".into(),
                 vid: "1083".into(),
-                pid: "1660".into()
+                pid: "1660".into(),
             }
         );
     }
@@ -534,6 +889,254 @@ Bus 001 Device 006: ID 04b8:0150 Seiko Epson Corp. ES-400";
         assert_eq!(
             resolve_usb_match(None, None, &dir.path().join("missing.toml"), "fujitsu").unwrap(),
             UsbMatch::Description("fujitsu".into())
+        );
+    }
+
+    #[test]
+    fn watch_rejects_missing_or_unexpected_command() {
+        let cli_watch_no_cmd = Cli::try_parse_from(["discover-scanner", "--watch"]).unwrap();
+        assert!(run(&cli_watch_no_cmd).is_err());
+
+        let cli_cmd_no_watch =
+            Cli::try_parse_from(["discover-scanner", "--", "scanbd", "-f"]).unwrap();
+        assert!(run(&cli_cmd_no_watch).is_err());
+    }
+
+    #[cfg(unix)]
+    fn make_mock_daemon(dir: &Path) -> (Vec<String>, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log_path = dir.join("daemon.log");
+        let script_path = dir.join("mock-daemon.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             trap 'echo stop >> {log}; exit 0' TERM INT\n\
+             echo start >> {log}\n\
+             while true; do sleep 0.05; done\n",
+            log = log_path.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (vec![script_path.to_string_lossy().into_owned()], log_path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_restarts_daemon_across_sleep_and_wake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sane_dir = tmp.path().join("sane.d");
+        let scanbd_dir = tmp.path().join("scanbd");
+        std::fs::create_dir_all(&sane_dir).unwrap();
+        std::fs::create_dir_all(&scanbd_dir).unwrap();
+
+        let (cmd, log_path) = make_mock_daemon(tmp.path());
+        let matcher = UsbMatch::Description("fujitsu".into());
+        let opts = WatchOptions {
+            vendor: "fujitsu",
+            matcher: &matcher,
+            sane_conf_dir: &sane_dir,
+            scanbd_conf_dir: &scanbd_dir,
+            command: &cmd,
+            poll_interval: Duration::from_millis(20),
+            settle_delay: Duration::ZERO,
+            grace_timeout: Duration::from_secs(2),
+        };
+
+        let wake_lsusb = "\
+Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub
+Bus 001 Device 005: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500";
+        let asleep_lsusb = "Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub";
+
+        let sequence: Vec<Result<String, String>> = vec![
+            Ok(SAMPLE_LSUSB.into()), // online at 001:004 -> start #1
+            Ok(SAMPLE_LSUSB.into()), // still 001:004 -> no-op
+            Ok(asleep_lsusb.into()), // sleep -> stop #1
+            Ok(asleep_lsusb.into()), // still asleep -> no-op
+            Ok(wake_lsusb.into()),   // wake at 001:005 -> start #2
+            Ok(wake_lsusb.into()),   // still 001:005 -> no-op
+        ];
+
+        let shutdown = AtomicBool::new(false);
+        let mut idx = 0usize;
+        watch_loop(
+            &opts,
+            || {
+                let res = sequence[idx].clone();
+                idx += 1;
+                if idx >= sequence.len() {
+                    // Let the final tick finish its transition, then shut down on sleep.
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                res
+            },
+            &shutdown,
+        );
+
+        let events: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(events, vec!["start", "stop", "start", "stop"]);
+        assert_eq!(
+            std::fs::read_to_string(sane_dir.join("fujitsu.conf")).unwrap(),
+            "usb 0x04c5 0x1156\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_restarts_daemon_on_fast_reenumeration_and_ignores_transient_lsusb_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sane_dir = tmp.path().join("sane.d");
+        let scanbd_dir = tmp.path().join("scanbd");
+        std::fs::create_dir_all(&sane_dir).unwrap();
+        std::fs::create_dir_all(&scanbd_dir).unwrap();
+
+        let (cmd, log_path) = make_mock_daemon(tmp.path());
+        let matcher = UsbMatch::Description("fujitsu".into());
+        let opts = WatchOptions {
+            vendor: "fujitsu",
+            matcher: &matcher,
+            sane_conf_dir: &sane_dir,
+            scanbd_conf_dir: &scanbd_dir,
+            command: &cmd,
+            poll_interval: Duration::from_millis(20),
+            settle_delay: Duration::ZERO,
+            grace_timeout: Duration::from_secs(2),
+        };
+
+        let reenum_lsusb = "Bus 001 Device 006: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500";
+        let sequence: Vec<Result<String, String>> = vec![
+            Ok(SAMPLE_LSUSB.into()),           // start #1 (001:004)
+            Err("transient lsusb err".into()), // must NOT stop daemon
+            Ok(reenum_lsusb.into()),           // 001:004 -> 001:006 -> stop #1, start #2
+            Ok(reenum_lsusb.into()),           // steady state at 001:006 -> no-op
+        ];
+
+        let shutdown = AtomicBool::new(false);
+        let mut idx = 0usize;
+        watch_loop(
+            &opts,
+            || {
+                let res = sequence[idx].clone();
+                idx += 1;
+                if idx >= sequence.len() {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                res
+            },
+            &shutdown,
+        );
+
+        let events: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(events, vec!["start", "stop", "start", "stop"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_waits_when_scanner_asleep_at_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sane_dir = tmp.path().join("sane.d");
+        let scanbd_dir = tmp.path().join("scanbd");
+        std::fs::create_dir_all(&sane_dir).unwrap();
+        std::fs::create_dir_all(&scanbd_dir).unwrap();
+
+        let (cmd, log_path) = make_mock_daemon(tmp.path());
+        let matcher = UsbMatch::Description("fujitsu".into());
+        let opts = WatchOptions {
+            vendor: "fujitsu",
+            matcher: &matcher,
+            sane_conf_dir: &sane_dir,
+            scanbd_conf_dir: &scanbd_dir,
+            command: &cmd,
+            poll_interval: Duration::from_millis(20),
+            settle_delay: Duration::ZERO,
+            grace_timeout: Duration::from_secs(2),
+        };
+
+        let sequence: Vec<Result<String, String>> = vec![
+            Ok(String::new()),       // asleep at startup -> wait
+            Ok(String::new()),       // still asleep
+            Ok(SAMPLE_LSUSB.into()), // wakes up -> start #1
+            Ok(SAMPLE_LSUSB.into()), // steady state -> no-op
+        ];
+
+        let shutdown = AtomicBool::new(false);
+        let mut idx = 0usize;
+        watch_loop(
+            &opts,
+            || {
+                let res = sequence[idx].clone();
+                idx += 1;
+                if idx >= sequence.len() {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                res
+            },
+            &shutdown,
+        );
+
+        let events: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(events, vec!["start", "stop"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_restarts_daemon_after_unexpected_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sane_dir = tmp.path().join("sane.d");
+        let scanbd_dir = tmp.path().join("scanbd");
+        std::fs::create_dir_all(&sane_dir).unwrap();
+        std::fs::create_dir_all(&scanbd_dir).unwrap();
+
+        let log_path = tmp.path().join("crash.log");
+        let script_path = tmp.path().join("exiting-daemon.sh");
+        let script = format!("#!/bin/sh\necho run >> {}\nexit 1\n", log_path.display());
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cmd = vec![script_path.to_string_lossy().into_owned()];
+
+        let matcher = UsbMatch::Description("fujitsu".into());
+        let opts = WatchOptions {
+            vendor: "fujitsu",
+            matcher: &matcher,
+            sane_conf_dir: &sane_dir,
+            scanbd_conf_dir: &scanbd_dir,
+            command: &cmd,
+            poll_interval: Duration::from_millis(40),
+            settle_delay: Duration::ZERO,
+            grace_timeout: Duration::from_secs(2),
+        };
+
+        let shutdown = AtomicBool::new(false);
+        let mut ticks = 0usize;
+        watch_loop(
+            &opts,
+            || {
+                ticks += 1;
+                if ticks >= 3 {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                Ok(SAMPLE_LSUSB.into())
+            },
+            &shutdown,
+        );
+
+        let runs = std::fs::read_to_string(&log_path).unwrap().lines().count();
+        assert!(
+            runs >= 2,
+            "expected daemon to be restarted, got {runs} runs"
         );
     }
 }
