@@ -1,0 +1,23 @@
+# scan-station
+
+> Headless document scanning server in Rust for Fujitsu ScanSnap and SANE USB scanners on single-board computers, with parallel multi-backend PDF uploads.
+
+## Core Documentation
+
+- [Overview](https://whizzzkid.github.io/scan-station/): Project overview, key features, and zero-config Docker Compose snippet.
+- [Quick Start](https://whizzzkid.github.io/scan-station/quick-start/): Zero-config Docker setup, DietPi/SBC provisioning, and verifying button-triggered scans.
+- [Upgrading from v1 to v2](https://whizzzkid.github.io/scan-station/upgrading-v1-to-v2/): Breaking changes table and migration guide from v1 shell scripts to the v2.0.0 Rust binary.
+- [Configuration Layers](https://whizzzkid.github.io/scan-station/configuration-layers/): Four-layer configuration precedence across defaults, `config.toml` with `${ENV_VAR}` substitution, `SCAN_*` env vars, and CLI flags.
+- [Environment Variables](https://whizzzkid.github.io/scan-station/environment-variables/): Complete reference for `SCAN_VENDOR`, `SCAN_USB_MATCH`, `SCAN_DPI`, `SCAN_MODE`, `SCAN_FILE_PREFIX`, `SCAN_DATE_FORMAT`, `SCAN_OUTPUT_DIR`, `SCAN_PROGRAM`, `SCAN_TMP_DIR`, `SCAN_ROTATE`, and `SCAN_PAGE_ORDER`.
+
+## Backends & Hardware
+
+- [Upload Backends](https://whizzzkid.github.io/scan-station/backends/): Configuration examples for Filesystem, Papra, Paperless-NGX, S3 / MinIO, Google Drive, `[backends.retry]`, and `[[fallback_backends]]`.
+- [Hardware Compatibility](https://whizzzkid.github.io/scan-station/hardware-compatibility/): Fujitsu ScanSnap S1500/iX500/iX1500 support, non-Fujitsu SANE backends (`canon_dr`, `epsonds`, `epjitsu`), and `discover-scanner --usb-match`.
+- [CLI Reference](https://whizzzkid.github.io/scan-station/cli-reference/): Subcommands and flags for `scan-station` (`scan`, `upload`, `validate`) and `discover-scanner`.
+
+## Optional
+
+- [Architecture](https://whizzzkid.github.io/scan-station/architecture/): SANE, `scanbd`, DBus socket forwarding, detached background upload lifecycle, workspace layout, and building from source.
+- [Adding Backends](https://whizzzkid.github.io/scan-station/adding-backends/): Developer guide for adding new feature-gated upload backends in Rust.
+- [Full Documentation (Single File)](https://whizzzkid.github.io/scan-station/llms-full.txt): Concatenated plain-text markdown of all documentation pages for offline or full-context LLM ingestion.

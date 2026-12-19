@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 36" fill="none" role="img" aria-label="scan-station logo">
+  <rect x="2" y="4" width="28" height="28" rx="7" fill="#14B8A6" />
+  <path d="M9 12h14M9 18h14M9 24h9" stroke="#042F2E" stroke-width="2.2" stroke-linecap="round" />
+  <circle cx="24" cy="24" r="2.5" fill="#CCFBF1" />
+  <text x="38" y="24" font-family="system-ui, -apple-system, sans-serif" font-size="18" font-weight="700" letter-spacing="-0.02em" fill="#F8FAFC">scan-station</text>
+</svg>
