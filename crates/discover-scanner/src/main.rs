@@ -1,11 +1,13 @@
 use clap::Parser;
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
+const SANE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SLEEP_SLICE: Duration = Duration::from_millis(100);
 const CHILD_STOP_POLL: Duration = Duration::from_millis(50);
 
@@ -383,6 +385,139 @@ fn stop_child(child: &mut Child, grace_timeout: Duration) {
     }
 }
 
+enum SaneProbeResult {
+    Ready(String),
+    NotReady(String),
+    Unavailable,
+    Interrupted,
+}
+
+enum TimedCommand {
+    Exited { success: bool, stdout: String },
+    TimedOut,
+    NotFound,
+    Failed(String),
+    Interrupted,
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    capture_stdout: bool,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> TimedCommand {
+    cmd.stdin(Stdio::null());
+    cmd.stderr(Stdio::null());
+    if capture_stdout {
+        cmd.stdout(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::null());
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TimedCommand::NotFound,
+        Err(e) => return TimedCommand::Failed(e.to_string()),
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            stop_child(&mut child, Duration::from_secs(1));
+            return TimedCommand::Interrupted;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                return TimedCommand::Exited {
+                    success: status.success(),
+                    stdout,
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    stop_child(&mut child, Duration::from_secs(1));
+                    return TimedCommand::TimedOut;
+                }
+                std::thread::sleep(CHILD_STOP_POLL);
+            }
+            Err(e) => {
+                stop_child(&mut child, Duration::from_secs(1));
+                return TimedCommand::Failed(e.to_string());
+            }
+        }
+    }
+}
+
+/// Verify that SANE's `<vendor>` backend can discover and open the scanner before starting `scanbd`.
+///
+/// Scanners such as the Fujitsu `ScanSnap` S1500 enumerate on USB as soon as the lid opens,
+/// several seconds before their firmware finishes initializing and responds to SANE/SCSI
+/// commands. Starting `scanbd` during that window causes `scanbd` to fail `sane_open()` and
+/// abandon polling permanently. Using an isolated `SANE_CONFIG_DIR` with only `<vendor>` in
+/// `dll.conf` keeps the probe fast (no slow `escl`/network backend discovery).
+fn probe_sane_ready(vendor: &str, device: &UsbDevice, shutdown: &AtomicBool) -> SaneProbeResult {
+    let probe_dir = std::env::temp_dir().join("discover-scanner-sane-probe");
+    if let Err(e) = std::fs::create_dir_all(&probe_dir) {
+        return SaneProbeResult::NotReady(format!("failed to create probe dir: {e}"));
+    }
+    if let Err(e) = std::fs::write(probe_dir.join("dll.conf"), format!("{vendor}\n")) {
+        return SaneProbeResult::NotReady(format!("failed to write probe dll.conf: {e}"));
+    }
+    let device_line = format!("usb 0x{} 0x{}\n", device.vid, device.pid);
+    if let Err(e) = std::fs::write(probe_dir.join(format!("{vendor}.conf")), device_line) {
+        return SaneProbeResult::NotReady(format!("failed to write probe backend conf: {e}"));
+    }
+
+    let mut list_cmd = Command::new("scanimage");
+    list_cmd
+        .args(["-f", "%d%n"])
+        .env("SANE_CONFIG_DIR", &probe_dir);
+    let sane_device =
+        match run_command_with_timeout(&mut list_cmd, true, SANE_PROBE_TIMEOUT, shutdown) {
+            TimedCommand::Exited {
+                success: true,
+                stdout,
+            } => {
+                let Some(dev) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) else {
+                    return SaneProbeResult::NotReady(
+                        "SANE backend has not detected scanner yet".into(),
+                    );
+                };
+                dev.to_owned()
+            }
+            TimedCommand::Exited { success: false, .. } => {
+                return SaneProbeResult::NotReady("scanimage device listing failed".into());
+            }
+            TimedCommand::TimedOut => {
+                return SaneProbeResult::NotReady("scanimage device listing timed out".into());
+            }
+            TimedCommand::NotFound => return SaneProbeResult::Unavailable,
+            TimedCommand::Failed(e) => return SaneProbeResult::NotReady(e),
+            TimedCommand::Interrupted => return SaneProbeResult::Interrupted,
+        };
+
+    let mut open_cmd = Command::new("scanimage");
+    open_cmd
+        .args(["-d", &sane_device, "-A"])
+        .env("SANE_CONFIG_DIR", &probe_dir);
+    match run_command_with_timeout(&mut open_cmd, false, SANE_PROBE_TIMEOUT, shutdown) {
+        TimedCommand::Exited { success: true, .. } => SaneProbeResult::Ready(sane_device),
+        TimedCommand::Exited { success: false, .. } => {
+            SaneProbeResult::NotReady(format!("sane_open failed for {sane_device}"))
+        }
+        TimedCommand::TimedOut => {
+            SaneProbeResult::NotReady(format!("sane_open timed out for {sane_device}"))
+        }
+        TimedCommand::NotFound => SaneProbeResult::Unavailable,
+        TimedCommand::Failed(e) => SaneProbeResult::NotReady(e),
+        TimedCommand::Interrupted => SaneProbeResult::Interrupted,
+    }
+}
+
 struct WatchOptions<'a> {
     vendor: &'a str,
     matcher: &'a UsbMatch,
@@ -394,19 +529,7 @@ struct WatchOptions<'a> {
     grace_timeout: Duration,
 }
 
-fn spawn_supervised(opts: &WatchOptions<'_>, device: &UsbDevice) -> Result<Child, String> {
-    let (sane_path, scanbd_path) = write_device_configs(
-        opts.vendor,
-        device,
-        opts.sane_conf_dir,
-        opts.scanbd_conf_dir,
-    )?;
-    eprintln!(
-        "wrote config to {} and {}",
-        sane_path.display(),
-        scanbd_path.display()
-    );
-
+fn spawn_supervised(opts: &WatchOptions<'_>) -> Result<Child, String> {
     let (program, args) = opts
         .command
         .split_first()
@@ -418,11 +541,20 @@ fn spawn_supervised(opts: &WatchOptions<'_>, device: &UsbDevice) -> Result<Child
         .map_err(|e| format!("failed to start {program}: {e}"))
 }
 
+#[derive(PartialEq, Eq)]
+enum WaitNotice {
+    None,
+    Offline,
+    SaneNotReady,
+}
+
 struct WatchState {
     child: Option<Child>,
     current_device: Option<UsbDevice>,
+    configured_device: Option<UsbDevice>,
     has_seen_device: bool,
-    waiting_logged: bool,
+    wait_notice: WaitNotice,
+    probe_unavailable_logged: bool,
 }
 
 impl WatchState {
@@ -430,8 +562,10 @@ impl WatchState {
         Self {
             child: None,
             current_device: None,
+            configured_device: None,
             has_seen_device: false,
-            waiting_logged: false,
+            wait_notice: WaitNotice::None,
+            probe_unavailable_logged: false,
         }
     }
 
@@ -456,29 +590,103 @@ impl WatchState {
         }
     }
 
-    fn start_for_device(&mut self, opts: &WatchOptions<'_>, device: UsbDevice) {
-        match spawn_supervised(opts, &device) {
+    fn ensure_configs_written(&mut self, opts: &WatchOptions<'_>, device: &UsbDevice) -> bool {
+        if self.configured_device.as_ref() == Some(device) {
+            return true;
+        }
+        match write_device_configs(
+            opts.vendor,
+            device,
+            opts.sane_conf_dir,
+            opts.scanbd_conf_dir,
+        ) {
+            Ok((sane_path, scanbd_path)) => {
+                eprintln!(
+                    "wrote config to {} and {}",
+                    sane_path.display(),
+                    scanbd_path.display()
+                );
+                self.configured_device = Some(device.clone());
+                true
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                false
+            }
+        }
+    }
+
+    fn prepare_and_start<S>(
+        &mut self,
+        opts: &WatchOptions<'_>,
+        device: UsbDevice,
+        sane_probe: &mut S,
+        shutdown: &AtomicBool,
+    ) -> bool
+    where
+        S: FnMut(&UsbDevice, &AtomicBool) -> SaneProbeResult,
+    {
+        if !self.ensure_configs_written(opts, &device) {
+            return false;
+        }
+
+        match sane_probe(&device, shutdown) {
+            SaneProbeResult::Ready(sane_name) => {
+                eprintln!("{} scanner ready ({sane_name})", opts.vendor);
+                self.wait_notice = WaitNotice::None;
+            }
+            SaneProbeResult::Unavailable => {
+                if !self.probe_unavailable_logged {
+                    eprintln!(
+                        "warning: scanimage not found; skipping SANE readiness probe and using settle delay"
+                    );
+                    self.probe_unavailable_logged = true;
+                }
+            }
+            SaneProbeResult::NotReady(reason) => {
+                if self.wait_notice != WaitNotice::SaneNotReady {
+                    eprintln!(
+                        "waiting for {} scanner to become ready for SANE ({reason})...",
+                        opts.vendor
+                    );
+                    self.wait_notice = WaitNotice::SaneNotReady;
+                }
+                return false;
+            }
+            SaneProbeResult::Interrupted => return true,
+        }
+
+        if sleep_interruptible(opts.settle_delay, shutdown) {
+            return true;
+        }
+
+        match spawn_supervised(opts) {
             Ok(proc) => {
                 self.child = Some(proc);
                 self.current_device = Some(device);
                 self.has_seen_device = true;
-                self.waiting_logged = false;
+                self.wait_notice = WaitNotice::None;
             }
             Err(e) => {
                 eprintln!("error: {e}");
             }
         }
+        false
     }
 
     /// Reconcile the running child process with the newly detected USB device.
     /// Returns `true` if interrupted by `shutdown`.
-    fn reconcile(
+    fn reconcile<S>(
         &mut self,
         opts: &WatchOptions<'_>,
         cmd_name: &str,
         detected: Option<UsbDevice>,
+        sane_probe: &mut S,
         shutdown: &AtomicBool,
-    ) -> bool {
+    ) -> bool
+    where
+        S: FnMut(&UsbDevice, &AtomicBool) -> SaneProbeResult,
+    {
         match (&self.current_device, detected) {
             (Some(cur), Some(det)) if *cur == det => false,
             (Some(cur), Some(det)) => {
@@ -490,11 +698,8 @@ impl WatchState {
                     stop_child(&mut proc, opts.grace_timeout);
                 }
                 self.current_device = None;
-                if sleep_interruptible(opts.settle_delay, shutdown) {
-                    return true;
-                }
-                self.start_for_device(opts, det);
-                false
+                self.wait_notice = WaitNotice::None;
+                self.prepare_and_start(opts, det, sane_probe, shutdown)
             }
             (Some(cur), None) => {
                 eprintln!(
@@ -505,28 +710,29 @@ impl WatchState {
                     stop_child(&mut proc, opts.grace_timeout);
                 }
                 self.current_device = None;
-                self.waiting_logged = true;
+                self.configured_device = None;
+                self.wait_notice = WaitNotice::Offline;
                 false
             }
             (None, Some(det)) => {
-                if self.has_seen_device || self.waiting_logged {
-                    eprintln!("{} scanner came online: {det}", opts.vendor);
-                    if sleep_interruptible(opts.settle_delay, shutdown) {
-                        return true;
+                if self.configured_device.as_ref() != Some(&det) {
+                    if self.has_seen_device || self.wait_notice == WaitNotice::Offline {
+                        eprintln!("{} scanner came online: {det}", opts.vendor);
+                    } else {
+                        eprintln!("{} scanner found: {det}", opts.vendor);
                     }
-                } else {
-                    eprintln!("{} scanner found: {det}", opts.vendor);
+                    self.wait_notice = WaitNotice::None;
                 }
-                self.start_for_device(opts, det);
-                false
+                self.prepare_and_start(opts, det, sane_probe, shutdown)
             }
             (None, None) => {
-                if !self.waiting_logged {
+                self.configured_device = None;
+                if self.wait_notice != WaitNotice::Offline {
                     eprintln!(
                         "waiting for {} scanner to come online (matcher: {:?})...",
                         opts.vendor, opts.matcher
                     );
-                    self.waiting_logged = true;
+                    self.wait_notice = WaitNotice::Offline;
                 }
                 false
             }
@@ -534,9 +740,10 @@ impl WatchState {
     }
 }
 
-fn watch_loop<F>(opts: &WatchOptions<'_>, mut probe: F, shutdown: &AtomicBool)
+fn watch_loop<F, S>(opts: &WatchOptions<'_>, mut probe: F, mut sane_probe: S, shutdown: &AtomicBool)
 where
     F: FnMut() -> Result<String, String>,
+    S: FnMut(&UsbDevice, &AtomicBool) -> SaneProbeResult,
 {
     let cmd_name = opts
         .command
@@ -551,7 +758,7 @@ where
         match probe() {
             Ok(stdout) => {
                 let detected = find_matching_device(&stdout, opts.matcher);
-                if state.reconcile(opts, cmd_name, detected, shutdown) {
+                if state.reconcile(opts, cmd_name, detected, &mut sane_probe, shutdown) {
                     break;
                 }
             }
@@ -604,7 +811,12 @@ fn run(cli: &Cli) -> Result<(), String> {
             settle_delay: Duration::from_secs(cli.settle_delay),
             grace_timeout: SHUTDOWN_GRACE_TIMEOUT,
         };
-        watch_loop(&opts, run_lsusb, &SHUTDOWN);
+        watch_loop(
+            &opts,
+            run_lsusb,
+            |dev, stop| probe_sane_ready(&vendor, dev, stop),
+            &SHUTDOWN,
+        );
         return Ok(());
     }
 
@@ -969,6 +1181,7 @@ Bus 001 Device 005: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500";
                 }
                 res
             },
+            |_, _| SaneProbeResult::Ready("fujitsu:ScanSnap S1500:1".into()),
             &shutdown,
         );
 
@@ -1026,6 +1239,7 @@ Bus 001 Device 005: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500";
                 }
                 res
             },
+            |_, _| SaneProbeResult::Ready("fujitsu:ScanSnap S1500:1".into()),
             &shutdown,
         );
 
@@ -1078,9 +1292,65 @@ Bus 001 Device 005: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500";
                 }
                 res
             },
+            |_, _| SaneProbeResult::Ready("fujitsu:ScanSnap S1500:1".into()),
             &shutdown,
         );
 
+        let events: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(events, vec!["start", "stop"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_waits_for_sane_readiness_before_starting_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sane_dir = tmp.path().join("sane.d");
+        let scanbd_dir = tmp.path().join("scanbd");
+        std::fs::create_dir_all(&sane_dir).unwrap();
+        std::fs::create_dir_all(&scanbd_dir).unwrap();
+
+        let (cmd, log_path) = make_mock_daemon(tmp.path());
+        let matcher = UsbMatch::Description("fujitsu".into());
+        let opts = WatchOptions {
+            vendor: "fujitsu",
+            matcher: &matcher,
+            sane_conf_dir: &sane_dir,
+            scanbd_conf_dir: &scanbd_dir,
+            command: &cmd,
+            poll_interval: Duration::from_millis(20),
+            settle_delay: Duration::ZERO,
+            grace_timeout: Duration::from_secs(2),
+        };
+
+        let shutdown = AtomicBool::new(false);
+        let mut usb_ticks = 0usize;
+        let mut probe_calls = 0usize;
+        watch_loop(
+            &opts,
+            || {
+                usb_ticks += 1;
+                if usb_ticks >= 4 {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                Ok(SAMPLE_LSUSB.into())
+            },
+            |_, _| {
+                probe_calls += 1;
+                if probe_calls < 3 {
+                    // Simulate scanner still warming up on first two polls after USB enum.
+                    SaneProbeResult::NotReady("firmware warming up".into())
+                } else {
+                    SaneProbeResult::Ready("fujitsu:ScanSnap S1500:32941".into())
+                }
+            },
+            &shutdown,
+        );
+
+        assert_eq!(probe_calls, 3);
         let events: Vec<String> = std::fs::read_to_string(&log_path)
             .unwrap()
             .lines()
@@ -1130,6 +1400,7 @@ Bus 001 Device 005: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500";
                 }
                 Ok(SAMPLE_LSUSB.into())
             },
+            |_, _| SaneProbeResult::Ready("fujitsu:ScanSnap S1500:1".into()),
             &shutdown,
         );
 
