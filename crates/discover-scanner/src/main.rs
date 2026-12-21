@@ -337,6 +337,102 @@ fn write_device_configs(
     Ok(paths)
 }
 
+/// Resolve Linux USB character device `(major, minor)` numbers from sysfs
+/// (`<sysfs_root>/*/busnum`, `devnum`, `dev`), falling back to the standard
+/// Linux USB device formula (`189`, `(bus - 1) * 128 + (dev - 1)`).
+#[cfg(any(target_os = "linux", test))]
+fn resolve_usb_dev_numbers(sysfs_root: &Path, bus: u32, dev: u32) -> Option<(u32, u32)> {
+    if let Ok(entries) = std::fs::read_dir(sysfs_root) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(b) = std::fs::read_to_string(dir.join("busnum")) else {
+                continue;
+            };
+            let Ok(d) = std::fs::read_to_string(dir.join("devnum")) else {
+                continue;
+            };
+            if b.trim().parse::<u32>().ok() != Some(bus)
+                || d.trim().parse::<u32>().ok() != Some(dev)
+            {
+                continue;
+            }
+            if let Ok(dev_str) = std::fs::read_to_string(dir.join("dev"))
+                && let Some((maj, min)) = dev_str.trim().split_once(':')
+                && let (Ok(maj), Ok(min)) = (maj.parse::<u32>(), min.parse::<u32>())
+            {
+                return Some((maj, min));
+            }
+        }
+    }
+    if bus >= 1 && (1..=128).contains(&dev) {
+        return Some((189, (bus - 1) * 128 + (dev - 1)));
+    }
+    None
+}
+
+/// Ensure `/dev/bus/usb/<bus>/<dev>` exists inside the container.
+///
+/// Docker containers running with `privileged: true` but without an explicit
+/// `/dev/bus/usb:/dev/bus/usb` bind mount get a static `/dev` snapshot at
+/// container creation time. When a USB scanner sleeps and wakes up, Linux
+/// assigns a new USB device number (e.g. `006/002` -> `006/003`). `lsusb` sees
+/// it via live sysfs, but `libusb`/SANE cannot open it until the character
+/// device node exists in `/dev/bus/usb/`.
+#[cfg(target_os = "linux")]
+fn ensure_usb_device_node(device: &UsbDevice) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let (Ok(bus), Ok(dev)) = (device.bus.parse::<u32>(), device.dev.parse::<u32>()) else {
+        return;
+    };
+    let Some((major, minor)) = resolve_usb_dev_numbers(Path::new("/sys/bus/usb/devices"), bus, dev)
+    else {
+        return;
+    };
+
+    let bus_dir = PathBuf::from(format!("/dev/bus/usb/{bus:03}"));
+    let node_path = bus_dir.join(format!("{dev:03}"));
+    let target_rdev = libc::makedev(major, minor);
+
+    if let Ok(meta) = std::fs::symlink_metadata(&node_path) {
+        if meta.file_type().is_char_device() && meta.rdev() == target_rdev {
+            return;
+        }
+        let _ = std::fs::remove_file(&node_path);
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&bus_dir) {
+        eprintln!(
+            "warning: failed to create {} for USB device node: {e}",
+            bus_dir.display()
+        );
+        return;
+    }
+
+    let Ok(c_path) = CString::new(node_path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `mknod` creates a char device node.
+    let rc = unsafe { libc::mknod(c_path.as_ptr(), libc::S_IFCHR | 0o664, target_rdev) };
+    if rc == 0 {
+        eprintln!(
+            "created USB device node {} ({major}:{minor})",
+            node_path.display()
+        );
+    } else {
+        let err = std::io::Error::last_os_error();
+        eprintln!(
+            "warning: {} missing and mknod failed ({err}); mount /dev/bus/usb:/dev/bus/usb or run privileged",
+            node_path.display()
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_usb_device_node(_device: &UsbDevice) {}
+
 fn run_lsusb() -> Result<String, String> {
     let output = Command::new("lsusb")
         .output()
@@ -829,7 +925,10 @@ fn run(cli: &Cli) -> Result<(), String> {
         watch_loop(
             &opts,
             run_lsusb,
-            |dev, stop| probe_sane_ready(&vendor, dev, stop),
+            |dev, stop| {
+                ensure_usb_device_node(dev);
+                probe_sane_ready(&vendor, dev, stop)
+            },
             &SHUTDOWN,
         );
         return Ok(());
@@ -844,6 +943,7 @@ fn run(cli: &Cli) -> Result<(), String> {
     })?;
 
     eprintln!("{vendor} scanner found: {device}");
+    ensure_usb_device_node(&device);
 
     let (sane_path, scanbd_path) =
         write_device_configs(&vendor, &device, &cli.sane_conf_dir, &cli.scanbd_conf_dir)?;
@@ -1443,5 +1543,20 @@ Bus 001 Device 005: ID 04c5:1156 Fujitsu, Ltd ScanSnap S1500";
             runs >= 2,
             "expected daemon to be restarted, got {runs} runs"
         );
+    }
+
+    #[test]
+    fn resolves_usb_dev_numbers_from_sysfs_and_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev_dir = tmp.path().join("6-1");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::write(dev_dir.join("busnum"), "6\n").unwrap();
+        std::fs::write(dev_dir.join("devnum"), "3\n").unwrap();
+        std::fs::write(dev_dir.join("dev"), "189:642\n").unwrap();
+
+        assert_eq!(resolve_usb_dev_numbers(tmp.path(), 6, 3), Some((189, 642)));
+        // Fallback formula when sysfs entry is absent: (bus - 1) * 128 + (dev - 1)
+        assert_eq!(resolve_usb_dev_numbers(tmp.path(), 1, 4), Some((189, 3)));
+        assert_eq!(resolve_usb_dev_numbers(tmp.path(), 0, 1), None);
     }
 }

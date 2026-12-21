@@ -32,6 +32,7 @@ services:
       - TZ=America/Edmonton
     volumes:
       - /ingest:/scans
+      - /dev/bus/usb:/dev/bus/usb
       - /var/run/dbus:/var/run/dbus
 ```
 
