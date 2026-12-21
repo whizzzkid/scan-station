@@ -293,9 +293,34 @@ fn find_matching_device(lsusb_output: &str, matcher: &UsbMatch) -> Option<UsbDev
     })
 }
 
+fn write_independent_file(
+    sane_dir: &Path,
+    scanbd_dir: &Path,
+    filename: &str,
+    contents: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let sane_path = sane_dir.join(filename);
+    std::fs::write(&sane_path, contents)
+        .map_err(|e| format!("failed to write {}: {e}", sane_path.display()))?;
+
+    let scanbd_path = scanbd_dir.join(filename);
+    if scanbd_path != sane_path
+        && std::fs::symlink_metadata(&scanbd_path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        std::fs::remove_file(&scanbd_path)
+            .map_err(|e| format!("failed to replace symlink {}: {e}", scanbd_path.display()))?;
+    }
+    std::fs::write(&scanbd_path, contents)
+        .map_err(|e| format!("failed to write {}: {e}", scanbd_path.display()))?;
+
+    Ok((sane_path, scanbd_path))
+}
+
 /// Write `usb 0x<vid> 0x<pid>` to both `<sane_conf_dir>/<vendor>.conf` and
-/// `<scanbd_conf_dir>/<vendor>.conf`, replacing any symlink at the `scanbd`
-/// target so the two directories remain independent.
+/// `<scanbd_conf_dir>/<vendor>.conf`, and restrict `dll.conf` in both
+/// directories to `<vendor>` so unrelated backends (e.g. `escl`) do not
+/// interfere with device discovery or opening. Any symlinks in `scanbd_conf_dir`
+/// are replaced so the two directories remain independent.
 fn write_device_configs(
     vendor_lower: &str,
     device: &UsbDevice,
@@ -304,22 +329,12 @@ fn write_device_configs(
 ) -> Result<(PathBuf, PathBuf), String> {
     let filename = format!("{vendor_lower}.conf");
     let device_line = format!("usb 0x{} 0x{}\n", device.vid, device.pid);
+    let paths = write_independent_file(sane_conf_dir, scanbd_conf_dir, &filename, &device_line)?;
 
-    let sane_path = sane_conf_dir.join(&filename);
-    std::fs::write(&sane_path, &device_line)
-        .map_err(|e| format!("failed to write {}: {e}", sane_path.display()))?;
+    let dll_contents = format!("{vendor_lower}\n");
+    write_independent_file(sane_conf_dir, scanbd_conf_dir, "dll.conf", &dll_contents)?;
 
-    let scanbd_path = scanbd_conf_dir.join(&filename);
-    if scanbd_path != sane_path
-        && std::fs::symlink_metadata(&scanbd_path).is_ok_and(|m| m.file_type().is_symlink())
-    {
-        std::fs::remove_file(&scanbd_path)
-            .map_err(|e| format!("failed to replace symlink {}: {e}", scanbd_path.display()))?;
-    }
-    std::fs::write(&scanbd_path, &device_line)
-        .map_err(|e| format!("failed to write {}: {e}", scanbd_path.display()))?;
-
-    Ok((sane_path, scanbd_path))
+    Ok(paths)
 }
 
 fn run_lsusb() -> Result<String, String> {
@@ -977,8 +992,13 @@ Bus 001 Device 003: ID cccc:dddd Fujitsu Second";
 
         let original_sane = sane_dir.join("fujitsu.conf");
         std::fs::write(&original_sane, "# default sane config\n").unwrap();
+        let original_dll = sane_dir.join("dll.conf");
+        std::fs::write(&original_dll, "fujitsu\nescl\n").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&original_sane, scanbd_dir.join("fujitsu.conf")).unwrap();
+        {
+            std::os::unix::fs::symlink(&original_sane, scanbd_dir.join("fujitsu.conf")).unwrap();
+            std::os::unix::fs::symlink(&original_dll, scanbd_dir.join("dll.conf")).unwrap();
+        }
 
         let device = UsbDevice {
             bus: "001".into(),
@@ -1000,6 +1020,20 @@ Bus 001 Device 003: ID cccc:dddd Fujitsu Second";
         );
         assert!(
             !std::fs::symlink_metadata(&scanbd_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(sane_dir.join("dll.conf")).unwrap(),
+            "fujitsu\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scanbd_dir.join("dll.conf")).unwrap(),
+            "fujitsu\n"
+        );
+        assert!(
+            !std::fs::symlink_metadata(scanbd_dir.join("dll.conf"))
                 .unwrap()
                 .file_type()
                 .is_symlink()
