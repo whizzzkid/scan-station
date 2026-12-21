@@ -161,6 +161,99 @@ jobs:
               test "$(grep -ac "/Rotate 180" /scans/invoice-*.pdf)" -ge 2
             '
 
+          echo "=== Verify discover-scanner --watch + SANE probe + scanbd sleep/wake ==="
+          docker run --rm scan-station:test bash -c '
+            set -euo pipefail
+            mkdir -p /tmp/mockbin
+            : > /tmp/lsusb.out
+            cat > /tmp/mockbin/lsusb << "EOF"
+          #!/bin/sh
+          cat /tmp/lsusb.out
+          EOF
+            chmod +x /tmp/mockbin/lsusb
+
+            find_scanbd_pid() {
+              for f in /proc/[0-9]*/comm; do
+                [ -r "$f" ] || continue
+                if [ "$(cat "$f" 2>/dev/null)" = "scanbd" ]; then
+                  echo "$f" | cut -d/ -f3
+                  return 0
+                fi
+              done
+              return 1
+            }
+
+            wait_for_scanbd_pid() {
+              for _ in $(seq 1 30); do
+                if pid=$(find_scanbd_pid); then
+                  echo "$pid"
+                  return 0
+                fi
+                sleep 0.5
+              done
+              return 1
+            }
+
+            wait_for_scanbd_gone() {
+              for _ in $(seq 1 30); do
+                if ! find_scanbd_pid >/dev/null; then
+                  return 0
+                fi
+                sleep 0.5
+              done
+              return 1
+            }
+
+            PATH="/tmp/mockbin:$PATH" discover-scanner \
+              --watch \
+              --vendor test \
+              --usb-match 04c5:11a2 \
+              --poll-interval 1 \
+              --settle-delay 0 \
+              -- stdbuf -oL scanbd -d1 -f >/tmp/watch.log 2>&1 &
+            WATCH_PID=$!
+            trap "kill -TERM $WATCH_PID 2>/dev/null || true; wait $WATCH_PID 2>/dev/null || true" EXIT
+
+            # 1. Asleep at startup: watcher stays alive and waits without starting scanbd.
+            sleep 2
+            kill -0 "$WATCH_PID"
+            ! find_scanbd_pid >/dev/null
+            grep -q "waiting for test scanner to come online" /tmp/watch.log
+
+            # 2. Scanner wakes up (bus 001 device 004): configs + dll.conf written,
+            #    real scanimage SANE probe succeeds against test:0, real scanbd starts.
+            echo "Bus 001 Device 004: ID 04c5:11a2 Fujitsu, Ltd ScanSnap S1500" > /tmp/lsusb.out
+            PID1=$(wait_for_scanbd_pid)
+            test -n "$PID1"
+            grep -q "test scanner ready (test:" /tmp/watch.log
+            test "$(cat /etc/sane.d/dll.conf)" = "test"
+            test "$(cat /etc/scanbd/dll.conf)" = "test"
+            test ! -L /etc/scanbd/dll.conf
+            test "$(cat /etc/sane.d/test.conf)" = "usb 0x04c5 0x11a2"
+            test "$(cat /etc/scanbd/test.conf)" = "usb 0x04c5 0x11a2"
+            test ! -L /etc/scanbd/test.conf
+            sleep 1
+            ! grep -q "Can'\''t open device" /tmp/watch.log
+
+            # 3. Scanner sleeps (disappears from lsusb): scanbd is stopped cleanly.
+            : > /tmp/lsusb.out
+            wait_for_scanbd_gone
+            grep -q "test scanner offline" /tmp/watch.log
+
+            # 4. Scanner wakes on a new USB address (bus 001 device 005): fresh scanbd starts.
+            echo "Bus 001 Device 005: ID 04c5:11a2 Fujitsu, Ltd ScanSnap S1500" > /tmp/lsusb.out
+            PID2=$(wait_for_scanbd_pid)
+            test -n "$PID2"
+            test "$PID1" != "$PID2"
+            ! grep -q "Can'\''t open device" /tmp/watch.log
+
+            # 5. Clean shutdown on SIGTERM stops scanbd and exits 0.
+            kill -TERM "$WATCH_PID"
+            wait "$WATCH_PID"
+            trap - EXIT
+            ! find_scanbd_pid >/dev/null
+          '
+
           echo "=== Check binary sizes ==="
           docker run --rm scan-station:test sh -c 'ls -lh /usr/local/bin/scan-station /usr/local/bin/discover-scanner'
 

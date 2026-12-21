@@ -104,10 +104,17 @@ Quick checklist:
 - **Size:** `default-features = false` on deps where practical. Every KB matters on SBCs.
 - **CI:** All GitHub Actions use only verified publishers (GitHub, Docker, Google). No third-party actions.
 
+## Runtime & Hardware Invariants
+
+- **Restrict `dll.conf` to `<vendor>`:** `discover-scanner` must write `<vendor>` to both `/etc/sane.d/dll.conf` and `/etc/scanbd/dll.conf` (replacing any symlink). Leaving Debian's stock backends enabled (e.g. `escl`) causes `scanbd` to fail opening the device and abandon polling.
+- **Probe SANE readiness before starting `scanbd`:** USB enumeration (`lsusb`) happens seconds before scanner firmware finishes waking up. Always verify SANE discovery + `sane_open()` (isolated `SANE_CONFIG_DIR` with `scanimage`) before starting `scanbd`.
+- **Keep `scanbd` line-buffered:** Run `scanbd` under `stdbuf -oL` in `conf/start-scanbd` because `scanbd` logs via `printf()` without flushing, which otherwise hides errors in non-TTY Docker logs until exit.
+- **Verify runtime changes in CI:** Changes touching `discover-scanner`, `conf/start-scanbd`, `conf/scanbd.conf`, or SANE/scanbd setup must be covered by the Docker smoke tests in `.github/workflows/ci.yml`.
+
 ## Conventions
 
 - Commits: conventional commits with emoji (`feat: ✨`, `fix: 🐛`, etc.)
-- PRs: always draft mode first
+- PRs: always open a draft PR automatically after completing changes
 - Config: TOML with `[[backends]]` array-of-tables
 - Feature gates: `#[cfg(feature = "...")]` on backend modules and config enum variants
 - No unnecessary dependencies — raw HTTP over SDKs
