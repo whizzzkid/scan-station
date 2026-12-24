@@ -37,6 +37,7 @@ services:
       - TZ=America/Edmonton
     volumes:
       - /ingest:/scans
+      - /dev/bus/usb:/dev/bus/usb
       - /var/run/dbus:/var/run/dbus
 ```
 
@@ -66,6 +67,7 @@ services:
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
     volumes:
       - /ingest:/scans
+      - /dev/bus/usb:/dev/bus/usb
       - /var/run/dbus:/var/run/dbus
       - ./config.toml:/etc/scan-station/config.toml:ro
 ```
@@ -76,7 +78,8 @@ services:
 <Aside type="caution" title="Required container flags">
   - `init: true` (or `docker run --init`) is required so PID 1 reaps detached `scan-station upload --remove` background processes.
   - `privileged: true` grants USB device access for `discover-scanner`, `scanbd`, and SANE.
-  - `/var/run/dbus:/var/run/dbus` is required for USB/DBus communication with `scanbd`.
+  - `/dev/bus/usb:/dev/bus/usb` exposes live USB device nodes when the scanner sleeps and wakes up (in privileged containers without this mount, `discover-scanner` also creates missing device nodes automatically).
+  - `/var/run/dbus:/var/run/dbus` is optional for DBus communication with `scanbd`.
 </Aside>
 
 Start the container:

@@ -1,0 +1,42 @@
+$schema: https://api.gitbook.com/gitbook-docs.yaml
+version: 1
+site:
+  title: scan-station
+  structure:
+    - type: section
+      key: section-docs
+      title: Documentation
+      path: docs
+      default: true
+      children:
+        - type: space
+          key: space-docs
+          title: Documentation
+          path: docs
+          default: true
+          content:
+            directory: ./website/src/content/docs
+    - type: section
+      key: section-developer-docs
+      title: Developer Docs
+      path: developer-docs
+      children:
+        - type: space
+          key: space-developer-docs
+          title: Developer Docs
+          path: developer-docs
+          default: true
+          content:
+            directory: ./docs
+    - type: section
+      key: section-example
+      title: Example Setup
+      path: example
+      children:
+        - type: space
+          key: space-example
+          title: Example Setup
+          path: example
+          default: true
+          content:
+            directory: ./example

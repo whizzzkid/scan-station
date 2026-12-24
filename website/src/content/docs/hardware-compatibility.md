@@ -46,4 +46,4 @@ discover-scanner --vendor canon_dr --usb-match "Canon Electronics"
 discover-scanner --vendor canon_dr --usb-match 1083:1660
 ```
 
-At container startup, `discover-scanner` writes `usb 0x<vid> 0x<pid>` into `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf` so both SANE and `scanbd` bind directly to the discovered USB device.
+At container startup and whenever the scanner wakes from sleep or reconnects, `discover-scanner --watch` writes `usb 0x<vid> 0x<pid>` into `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf`, restricts `dll.conf` in both directories to `<vendor>` (so unrelated backends like `escl` do not interfere), waits until SANE can open the device, and restarts `scanbd` automatically.

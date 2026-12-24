@@ -8,5 +8,8 @@ description = "USB scanner discovery for scan-station"
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
