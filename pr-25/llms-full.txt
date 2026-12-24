@@ -37,6 +37,7 @@ services:
       - TZ=America/Edmonton
     volumes:
       - /ingest:/scans
+      - /dev/bus/usb:/dev/bus/usb
       - /var/run/dbus:/var/run/dbus
 ```
 
@@ -99,6 +100,7 @@ services:
       - TZ=America/Edmonton
     volumes:
       - /ingest:/scans
+      - /dev/bus/usb:/dev/bus/usb
       - /var/run/dbus:/var/run/dbus
 ```
 
@@ -128,6 +130,7 @@ services:
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
     volumes:
       - /ingest:/scans
+      - /dev/bus/usb:/dev/bus/usb
       - /var/run/dbus:/var/run/dbus
       - ./config.toml:/etc/scan-station/config.toml:ro
 ```
@@ -138,7 +141,8 @@ services:
 <Aside type="caution" title="Required container flags">
   - `init: true` (or `docker run --init`) is required so PID 1 reaps detached `scan-station upload --remove` background processes.
   - `privileged: true` grants USB device access for `discover-scanner`, `scanbd`, and SANE.
-  - `/var/run/dbus:/var/run/dbus` is required for USB/DBus communication with `scanbd`.
+  - `/dev/bus/usb:/dev/bus/usb` exposes live USB device nodes when the scanner sleeps and wakes up (in privileged containers without this mount, `discover-scanner` also creates missing device nodes automatically).
+  - `/var/run/dbus:/var/run/dbus` is optional for DBus communication with `scanbd`.
 </Aside>
 
 Start the container:
@@ -632,7 +636,7 @@ discover-scanner --vendor canon_dr --usb-match "Canon Electronics"
 discover-scanner --vendor canon_dr --usb-match 1083:1660
 ```
 
-At container startup, `discover-scanner` writes `usb 0x<vid> 0x<pid>` into `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf` so both SANE and `scanbd` bind directly to the discovered USB device.
+At container startup and whenever the scanner wakes from sleep or reconnects, `discover-scanner --watch` writes `usb 0x<vid> 0x<pid>` into `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf`, restricts `dll.conf` in both directories to `<vendor>` (so unrelated backends like `escl` do not interfere), waits until SANE can open the device, and restarts `scanbd` automatically.
 
 ---
 
@@ -711,7 +715,7 @@ scan-station --config config.toml validate
 Tiny (~500 KB) synchronous binary that detects USB scanners via `lsusb` and writes SANE and `scanbd` device configuration files.
 
 ```text
-discover-scanner [--vendor NAME] [--usb-match MATCH] [--config PATH] [--sane-conf-dir PATH] [--scanbd-conf-dir PATH]
+discover-scanner [--vendor NAME] [--usb-match MATCH] [--config PATH] [--sane-conf-dir PATH] [--scanbd-conf-dir PATH] [--watch [--poll-interval SECS] [--settle-delay SECS] -- COMMAND...]
 ```
 
 | Flag | Default | Description |
@@ -721,6 +725,9 @@ discover-scanner [--vendor NAME] [--usb-match MATCH] [--config PATH] [--sane-con
 | `--config <PATH>` | `/etc/scan-station/config.toml` | Optional TOML config file to read `[scan]` values |
 | `--sane-conf-dir <PATH>` | `/etc/sane.d` | Target directory for SANE config |
 | `--scanbd-conf-dir <PATH>` | `/etc/scanbd` | Target directory for `scanbd` config |
+| `--watch` | `false` | Continuously watch for scanner sleep/wake/reconnect events and supervise the command given after `--` |
+| `--poll-interval <SECS>` | `2` | USB polling interval in seconds when `--watch` is enabled |
+| `--settle-delay <SECS>` | `1` | Seconds to wait after a scanner wakes/reconnects before starting the supervised command |
 
 ---
 
@@ -732,8 +739,8 @@ discover-scanner [--vendor NAME] [--usb-match MATCH] [--config PATH] [--sane-con
 
 1. **Container Startup (`/usr/local/bin/start-scanbd`)**:
    - Persists container environment variables to `/run/scan-station.env` (`umask 077`, `export -p`) because upstream `scanbd` invokes action scripts via `execle()` with a stripped environment (`PATH`, `PWD`, `USER`, `HOME`, `SCANBD_DEVICE`, `SCANBD_ACTION`).
-   - Runs `discover-scanner` once to resolve the USB `VID:PID` via `lsusb` and write `usb 0x<vid> 0x<pid>` to `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf`.
-   - Starts `scanbd -d1 -f` in the foreground, communicating with USB/DBus via the forwarded `/var/run/dbus` socket.
+   - Runs `discover-scanner --watch -- stdbuf -oL scanbd -d1 -f`, which monitors `lsusb` for the configured scanner's USB bus/device address and `VID:PID`, writes `usb 0x<vid> 0x<pid>` to `/etc/sane.d/<vendor>.conf` and `/etc/scanbd/<vendor>.conf`, restricts `dll.conf` in both directories to `<vendor>`, ensures `/dev/bus/usb/<bus>/<dev>` exists, verifies SANE can open the device, and supervises `scanbd`.
+   - Because `scanbd`'s `libudev` hotplug monitor does not receive host `udevd` netlink events inside a container, `discover-scanner --watch` automatically stops `scanbd` when the scanner sleeps/disconnects and restarts it once the scanner wakes up and passes the SANE readiness probe.
 2. **Button Press**:
    - `scanbd` detects the physical button press and executes `/etc/scanbd/scripts/scan-station`.
    - The trigger script sources `/run/scan-station.env` and `exec`s `scan-station scan --background-upload`.
