@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.1](https://github.com/whizzzkid/scan-station/compare/v2.0.0...v2.0.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* 🐛 automatically recover from scanner sleep/wake reconnects ([#27](https://github.com/whizzzkid/scan-station/issues/27)) ([50db69e](https://github.com/whizzzkid/scan-station/commit/50db69e81ff093f71ee59bfc832ff8fbd6f2d357))
+
 ## [2.0.0](https://github.com/whizzzkid/scan-station/compare/v1.0.0...v2.0.0) (2026-12-05)
 
 
