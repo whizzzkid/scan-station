@@ -76,7 +76,7 @@ scan-station --config config.toml validate
 Tiny (~500 KB) synchronous binary that detects USB scanners via `lsusb` and writes SANE and `scanbd` device configuration files.
 
 ```text
-discover-scanner [--vendor NAME] [--usb-match MATCH] [--config PATH] [--sane-conf-dir PATH] [--scanbd-conf-dir PATH]
+discover-scanner [--vendor NAME] [--usb-match MATCH] [--config PATH] [--sane-conf-dir PATH] [--scanbd-conf-dir PATH] [--watch [--poll-interval SECS] [--settle-delay SECS] -- COMMAND...]
 ```
 
 | Flag | Default | Description |
@@ -86,3 +86,6 @@ discover-scanner [--vendor NAME] [--usb-match MATCH] [--config PATH] [--sane-con
 | `--config <PATH>` | `/etc/scan-station/config.toml` | Optional TOML config file to read `[scan]` values |
 | `--sane-conf-dir <PATH>` | `/etc/sane.d` | Target directory for SANE config |
 | `--scanbd-conf-dir <PATH>` | `/etc/scanbd` | Target directory for `scanbd` config |
+| `--watch` | `false` | Continuously watch for scanner sleep/wake/reconnect events and supervise the command given after `--` |
+| `--poll-interval <SECS>` | `2` | USB polling interval in seconds when `--watch` is enabled |
+| `--settle-delay <SECS>` | `1` | Seconds to wait after a scanner wakes/reconnects before starting the supervised command |

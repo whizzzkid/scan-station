@@ -38,7 +38,8 @@ docker compose up -d
 | Container path | Host path | Purpose |
 |---------------|-----------|---------|
 | `/scans` | `./scans` or NFS share | Scanned PDF output |
-| `/var/run/dbus` | `/var/run/dbus` | USB scanner communication |
+| `/dev/bus/usb` | `/dev/bus/usb` | Live USB scanner hotplug / sleep-wake device nodes |
+| `/var/run/dbus` | `/var/run/dbus` | USB/DBus communication |
 
 ## Optional mounts
 

@@ -53,7 +53,8 @@ services:
       # Required: scanned PDFs land here
       - ${SCAN_OUTPUT_PATH:-./scans}:/scans
 
-      # Required: USB/dbus access for scanner communication
+      # Required: USB/dbus access for scanner communication and live hotplug nodes
+      - /dev/bus/usb:/dev/bus/usb
       - /var/run/dbus:/var/run/dbus
 
       # Optional: mount config file for multi-backend setups
