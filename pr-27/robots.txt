@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://whizzzkid.github.io/scan-station/sitemap-index.xml
