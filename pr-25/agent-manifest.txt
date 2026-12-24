@@ -1,9 +1,0 @@
-Site-Name: scan-station
-Site-Description: Documentation for whizzzkid/scan-station v2.0.0, a headless Rust document scanning server for Fujitsu ScanSnap and SANE USB scanners.
-Allow-Training: yes
-Allow-RAG: yes
-Allow-Actions: no
-Preferred-Interface: markdown
-API-Docs: https://whizzzkid.github.io/scan-station/llms.txt
-Full-Docs: https://whizzzkid.github.io/scan-station/llms-full.txt
-Sitemap: https://whizzzkid.github.io/scan-station/sitemap-index.xml
